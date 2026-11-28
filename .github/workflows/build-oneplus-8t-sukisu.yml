@@ -1,0 +1,431 @@
+name: Build OnePlus 8T (kebab) 4.19 - SukiSU Nova + SUSFS
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source repo. Default is the LineageOS sm8250 tree (4.19.325, latest ASB merged - 4.19 is EOL upstream, this tree is the newest state kebab gets). For stock OxygenOS use https://github.com/OnePlusOSS/android_kernel_oneplus_sm8250.git with branch oneplus/sm8250_u_14.0.0_op8t."
+        type: string
+        default: "https://github.com/LineageOS/android_kernel_oneplus_sm8250.git"
+      kernel_branch:
+        description: "Branch or tag of the kernel repo"
+        type: string
+        default: "lineage-23.2"
+      defconfigs:
+        description: "Defconfig targets, space-separated, applied in order (kona = SD865 platform of the 8T)"
+        type: string
+        default: "vendor/kona-perf_defconfig vendor/oplus.config"
+      enable_susfs:
+        description: "Apply SUSFS (v1.5.5, the kernel-4.19 branch - upstream stopped non-GKI work there, so this is the newest 4.19 susfs that exists). Hard-fails the build if the patch does not apply or CONFIG_KSU_SUSFS is missing from the built .config."
+        type: boolean
+        default: true
+      susfs_ref:
+        description: "SUSFS commit/tag to pin on the kernel-4.19 branch (blank = branch tip). The exact commit used is written into BuildInfo."
+        type: string
+        default: ""
+      hook_mode:
+        description: "How SukiSU hooks the kernel. manual_hooks applies the official 4.19 hooks patch and verifies the calls landed in the source (deterministic, recommended). branch_link sets CONFIG_KSU_HACK_ARM64_BRANCH_LINK and patches call sites at runtime (no source patch, but hooking success varies per compiler)."
+        type: choice
+        options:
+          - manual_hooks
+          - branch_link
+        default: manual_hooks
+      enable_kpm:
+        description: "Enable CONFIG_KPM (native in SukiSU Nova, selects KALLSYMS_ALL - verified in the built .config) and bundle any .kpm files from sources/kpms"
+        type: boolean
+        default: true
+      apply_wild_patches:
+        description: "Try the vendored WildKernels patches that fit a 4.19 tree (common/*.patch + the <=6.1 unicode fix). Every patch is dry-run first; what does not fit is reported, not faked."
+        type: boolean
+        default: true
+      usb_hardening:
+        description: "Apply the vendored deny_new_usb / deny_usb_gadget sysctl patches (reported per-patch, skipped if they do not fit)"
+        type: boolean
+        default: true
+      hide_manager_socket:
+        description: "Apply the vendored patch that hides the root-manager socket from /proc/net/unix"
+        type: boolean
+        default: true
+      merge_aosp_common:
+        description: "Try merging the android13-4.19 ACK state from googlesource on top of the source tree. The kebab tree usually already contains it; on conflicts the merge is aborted loudly and the build continues without it."
+        type: boolean
+        default: false
+      anykernel_repo:
+        description: "AnyKernel3 repo used for the flashable zip"
+        type: string
+        default: "https://github.com/osm0sis/AnyKernel3.git"
+      device_names:
+        description: "Flashable-zip device check, comma-separated (model names this zip will flash on)"
+        type: string
+        default: "kebab,OnePlus8T,KB2000,KB2001,KB2003,KB2005"
+      kernel_name:
+        description: "kernel.string written into the zip (what the flasher shows)"
+        type: string
+        default: "DcS-Nova-kebab"
+
+jobs:
+  build:
+    name: Build kebab kernel
+    runs-on: ubuntu-latest
+    env:
+      ARCH: arm64
+      KBUILD_BUILD_USER: "Dev_DcS"
+      KBUILD_BUILD_HOST: "github-actions"
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup toolchain & dependencies
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            cpio kmod python3 rsync zip curl ca-certificates device-tree-compiler
+          TC="$RUNNER_TEMP/proton-clang"
+          for i in 1 2 3; do
+            curl -L --retry 3 -o "$RUNNER_TEMP/tc.tar.gz" \
+              https://github.com/kdrag0n/proton-clang/archive/refs/heads/master.tar.gz && break
+            echo "::warning::toolchain download attempt $i failed, retrying"
+            sleep 10
+          done
+          mkdir -p "$TC"
+          tar -xzf "$RUNNER_TEMP/tc.tar.gz" -C "$TC" --strip-components=1 || { echo "::error::toolchain tarball would not unpack - proton-clang fetch is broken"; exit 1; }
+          echo "TC_DIR=$TC" >> "$GITHUB_ENV"
+          "$TC/bin/clang" --version | head -n1
+
+      - name: Clone kernel source
+        id: clone-kernel
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel_workspace && break
+            echo "::warning::clone attempt $i failed, retrying"
+            sleep 10
+          done
+          [ -d kernel_workspace ] || { echo "::error::kernel repo ${{ inputs.kernel_repo }} branch ${{ inputs.kernel_branch }} would not clone"; exit 1; }
+          cd kernel_workspace
+          KVER="$(awk '/^VERSION =/ {print $3}' Makefile).$(awk '/^PATCHLEVEL =/ {print $3}' Makefile).$(awk '/^SUBLEVEL =/ {print $3}' Makefile)"
+          echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+          echo "[*] kernel: $KVER (${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }})"
+          case "$KVER" in 4.19.*) ;; *) echo "::error::this workflow wires SUSFS 1.5.5 and the 4.19 hooks - $KVER is not a 4.19 tree, patch math will not hold"; exit 1 ;; esac
+
+      - name: Merge AOSP android13-4.19 state (optional)
+        id: merge-aosp
+        if: ${{ inputs.merge_aosp_common }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          git fetch --depth=200 https://android.googlesource.com/kernel/common android13-4.19 2>/dev/null \
+            || { echo "::warning::could not reach googlesource - skipping ACK merge, the LineageOS tree already carries the last 4.19 ASB merges"; exit 0; }
+          if git merge --no-edit FETCH_HEAD >/dev/null 2>&1; then
+            echo "[+] android13-4.19 ACK merged clean"
+            echo "aosp_merge=merged" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort 2>/dev/null || true
+            echo "::warning::ACK merge hit conflicts (expected - this tree is heavily OEM-modified). Aborted cleanly, building on the source tree as-is. 4.19 is EOL at .325, so nothing newer exists to miss."
+            echo "aosp_merge=conflicts-aborted" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup SukiSU Nova (builtin branch)
+        shell: bash
+        run: |
+          cd kernel_workspace
+          for i in 1 2 3; do
+            git clone --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU && break
+            echo "::warning::SukiSU-Nova clone attempt $i failed, retrying"
+            sleep 10
+          done
+          [ -f KernelSU/kernel/Kconfig ] || { echo "::error::SukiSU-Nova builtin branch would not clone or has no kernel/Kconfig - root without a driver is just a vibe"; exit 1; }
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q "kernelsu" drivers/Makefile || { echo "::error::drivers/Makefile wiring failed"; exit 1; }
+          grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig || { echo "::error::drivers/Kconfig wiring failed"; exit 1; }
+          [ -L drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink failed"; exit 1; }
+          git -C KernelSU rev-parse HEAD > ../sukisu_commit.txt
+          echo "[+] nova in the walls - the sequel has better CGI than the ultra ($(cut -c1-10 ../sukisu_commit.txt))"
+
+      - name: Apply hook entry points
+        shell: bash
+        run: |
+          cd kernel_workspace
+          if [ "${{ inputs.hook_mode }}" = "manual_hooks" ]; then
+            HOOKS="$RUNNER_TEMP/ksu_hooks_sukisu_4.19.patch"
+            for i in 1 2 3; do
+              curl -LSs --retry 3 -o "$HOOKS" \
+                https://raw.githubusercontent.com/SukiSU-Nova/SukiSU_patch/main/4.19/ksu_hooks_sukisu_4.19.patch && break
+              echo "::warning::hooks patch fetch attempt $i failed, retrying"
+              sleep 10
+            done
+            [ -s "$HOOKS" ] || { echo "::error::could not fetch the official 4.19 hooks patch"; exit 1; }
+            if ! patch -p1 --dry-run < "$HOOKS" >/dev/null; then
+              echo "::error::ksu_hooks_sukisu_4.19.patch does not fit this tree. Switch hook_mode to branch_link, or hand-port the rejects to this vendor source."
+              exit 1
+            fi
+            patch -p1 < "$HOOKS" || { echo "::error::hooks patch failed on apply after a clean dry-run - that should not happen"; exit 1; }
+            for f in fs/exec.c fs/open.c fs/stat.c fs/read_write.c; do
+              grep -q "ksu_handle" "$f" || { echo "::error::hooks missing in $f after patch - the patch applied but the calls are not there"; exit 1; }
+            done
+            echo "[+] manual hook entry points verified in the source"
+          else
+            echo "[i] branch_link mode: no source hooks, CONFIG_KSU_HACK_ARM64_BRANCH_LINK patches the call sites at runtime (4.19+ arm64 is its home turf)"
+          fi
+
+      - name: Apply SUSFS (kernel-4.19, v1.5.5)
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          for i in 1 2 3; do
+            git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu && break
+            echo "::warning::susfs4ksu clone attempt $i failed, retrying"
+            sleep 10
+          done
+          [ -d susfs4ksu/kernel_patches ] || { echo "::error::susfs4ksu kernel-4.19 would not clone while enable_susfs is on - not shipping a susfs-less 'susfs' kernel"; exit 1; }
+          [ "$(date +%d%a)" = "13Fri" ] && echo "[i] friday the 13th - patches apply themselves today" || true
+          if [ -n "${{ inputs.susfs_ref }}" ]; then
+            git -C susfs4ksu fetch --depth=1 origin "${{ inputs.susfs_ref }}" 2>/dev/null || git -C susfs4ksu fetch --unshallow origin
+            git -C susfs4ksu checkout -q FETCH_HEAD 2>/dev/null || git -C susfs4ksu checkout -q "${{ inputs.susfs_ref }}" \
+              || { echo "::error::susfs_ref '${{ inputs.susfs_ref }}' not resolvable in susfs4ksu kernel-4.19"; exit 1; }
+            echo "[+] susfs pinned to ${{ inputs.susfs_ref }}"
+          fi
+          git -C susfs4ksu rev-parse HEAD > ../susfs_commit.txt
+          SUSFS_PATCH="susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch"
+          [ -f "$SUSFS_PATCH" ] || { echo "::error::50_add_susfs_in_kernel-4.19.patch missing from the susfs4ksu clone"; exit 1; }
+          cp -rf susfs4ksu/kernel_patches/fs/* fs/
+          cp -rf susfs4ksu/kernel_patches/include/linux/* include/linux/
+          [ -f fs/susfs.c ] || { echo "::error::susfs fs/ sources did not land"; exit 1; }
+          if ! patch -p1 --dry-run < "$SUSFS_PATCH" >/dev/null; then
+            echo "::error::50_add_susfs_in_kernel-4.19.patch does not fit this tree - kebab's vendor fs/ is not the AOSP fs/ this patch expects. Fix the rejects by hand or turn enable_susfs off."
+            exit 1
+          fi
+          patch -p1 < "$SUSFS_PATCH" || { echo "::error::susfs patch failed on apply after a clean dry-run"; exit 1; }
+          grep -q "susfs" fs/Makefile || { echo "::error::fs/Makefile has no susfs entry after patching"; exit 1; }
+          echo "[+] SUSFS kernel side in @ $(cut -c1-10 ../susfs_commit.txt) (v1.5.5, the last of the non-GKI line)"
+
+      - name: Apply vendored wild patches (what fits)
+        id: wild
+        if: ${{ inputs.apply_wild_patches }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          V_WILD="$GITHUB_WORKSPACE/sources/wild_patches"
+          [ -d "$V_WILD/common" ] || { echo "::error::sources/wild_patches/common is missing from the repo checkout"; exit 1; }
+          applied=0; skipped=0
+          for p in "$V_WILD"/common/*.patch "$V_WILD"/unicode_bypass_fix_6.1-.patch; do
+            [ -f "$p" ] || continue
+            case "$(basename "$p")" in
+              unicode_bypass_fix_6.1+.patch) echo "::warning::wild: unicode_bypass_fix_6.1+.patch is the >6.1 variant - skipped on 4.19, the 6.1- one is ours"; skipped=$((skipped+1)); continue ;;
+              unicode_bypass_fix_6.1-.patch) [ "$p" = "$V_WILD/common/unicode_bypass_fix_6.1-.patch" ] && continue || true ;; esac
+            if patch -p1 --dry-run < "$p" >/dev/null 2>&1; then
+              patch -p1 < "$p" >/dev/null && echo "[+] wild: $(basename "$p")"
+              applied=$((applied+1))
+            else
+              echo "::warning::wild: $(basename "$p") does not fit this 4.19 tree - skipped (needs a backport, not a prayer)"
+              skipped=$((skipped+1))
+            fi
+          done
+          echo "wild_applied=$applied" >> "$GITHUB_OUTPUT"
+          echo "wild_skipped=$skipped" >> "$GITHUB_OUTPUT"
+          echo "[i] wild patches: $applied applied, $skipped skipped (version-specific dirs like bbrv3/ntsync/droidspaces are GKI-era, not for 4.19)"
+
+      - name: Apply USB hardening switches
+        if: ${{ inputs.usb_hardening }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          USBD="$GITHUB_WORKSPACE/kernel-patches/usb-hardening"
+          [ -d "$USBD" ] || { echo "::error::kernel-patches/usb-hardening is missing from the repo checkout"; exit 1; }
+          for p in "$USBD"/*.patch; do
+            if patch -p1 --dry-run < "$p" >/dev/null 2>&1; then
+              patch -p1 < "$p" >/dev/null && echo "[+] usb hardening: $(basename "$p")"
+            else
+              echo "::warning::usb hardening: $(basename "$p") does not fit this tree - skipped"
+            fi
+          done
+
+      - name: Hide manager socket from /proc/net/unix
+        if: ${{ inputs.hide_manager_socket }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          P="$GITHUB_WORKSPACE/kernel-patches/proc-hide/0001-proc-net-unix-hide-manager-socket.patch"
+          [ -f "$P" ] || { echo "::error::proc-hide patch is missing from the repo checkout"; exit 1; }
+          if patch -p1 --dry-run < "$P" >/dev/null 2>&1; then
+            patch -p1 < "$P" >/dev/null && echo "[+] manager socket off the /proc/net/unix guest list"
+          else
+            echo "::warning::proc-hide patch does not fit this tree - skipped (susfs sus_path covers most of it anyway)"
+          fi
+
+      - name: Configure
+        shell: bash
+        run: |
+          cd kernel_workspace
+          export PATH="$TC_DIR/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- ${{ inputs.defconfigs }}
+          CFG="scripts/config --file out/.config"
+          $CFG -e KSU -e SECURITY_DMESG_RESTRICT -e KSU_NOPRINTK -d KSU_DEBUG -d KSU_FEATURE_ADBROOT
+          [ "${{ inputs.hook_mode }}" = "branch_link" ] && $CFG -e KSU_HACK_ARM64_BRANCH_LINK || true
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            $CFG -e KPM -e KALLSYMS -e KALLSYMS_ALL
+          fi
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            $CFG -e KSU_SUSFS \
+                 -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
+                 -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+                 -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -e KSU_SUSFS_OPEN_REDIRECT \
+                 -e KSU_SUSFS_SUS_MAP -d KSU_SUSFS_ENABLE_LOG
+          fi
+          make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- olddefconfig
+          echo "[i] kconfig wish list applied - olddefconfig keeps what this tree actually has, the verify step checks the deal-breakers"
+
+      - name: Compile kernel
+        id: compile
+        shell: bash
+        run: |
+          cd kernel_workspace
+          export PATH="$TC_DIR/bin:$PATH"
+          MAKEFLAGS="O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu-"
+          if ! make $MAKEFLAGS -j"$(nproc)" 2>&1 | tee ../build.log; then
+            echo "::error::kernel compile failed - last 60 lines of the log:"
+            tail -n 60 ../build.log
+            exit 1
+          fi
+          [ -f out/arch/arm64/boot/Image.gz ] || make $MAKEFLAGS Image.gz 2>&1 | tee -a ../build.log || { echo "::error::explicit Image.gz target failed too - nothing flashable will come out of this tree"; exit 1; }
+          make $MAKEFLAGS Image.gz-dtb >/dev/null 2>&1 || true
+          for cand in Image.gz-dtb Image.gz Image; do
+            if [ -f "out/arch/arm64/boot/$cand" ]; then
+              echo "kernel_image=$cand" >> "$GITHUB_OUTPUT"
+              echo "[*] kernel image: $cand"
+              break
+            fi
+          done
+          grep -q "^kernel_image=" "$GITHUB_OUTPUT" || { echo "::error::no kernel image in out/arch/arm64/boot - the compile produced nothing flashable"; exit 1; }
+          [ -f out/arch/arm64/boot/Image.gz-dtb ] || echo "::warning::no Image.gz-dtb - flashing Image.gz keeps the stock dtb from the boot partition"
+
+      - name: Verify the build is what it says it is
+        shell: bash
+        run: |
+          cd kernel_workspace
+          [ -f out/.config ] || { echo "::error::out/.config missing after compile"; exit 1; }
+          grep -q "^CONFIG_KSU=y" out/.config || { echo "::error::CONFIG_KSU is not built-in - SukiSU dropped out of the config"; exit 1; }
+          if [ "${{ inputs.hook_mode }}" = "branch_link" ]; then
+            grep -q "^CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y" out/.config || { echo "::error::branch_link mode but CONFIG_KSU_HACK_ARM64_BRANCH_LINK did not stick"; exit 1; }
+          fi
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "::error::enable_susfs is on but CONFIG_KSU_SUSFS is not in the built .config - a 'susfs' kernel without susfs is not shipping"; exit 1; }
+            obj="$(find out -name 'susfs*.o' -type f 2>/dev/null | head -n1 || true)"
+            [ -n "$obj" ] || { echo "::error::no susfs object file in out/ - fs/susfs.c did not compile"; exit 1; }
+            echo "[+] susfs verified in the walls ($obj)"
+          fi
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            grep -q "^CONFIG_KPM=y" out/.config || { echo "::error::enable_kpm is on but CONFIG_KPM is not in the built .config"; exit 1; }
+            grep -q "^CONFIG_KALLSYMS_ALL=y" out/.config || { echo "::error::KPM needs CONFIG_KALLSYMS_ALL=y and it did not stick"; exit 1; }
+            echo "[+] KPM on, kallsyms complete"
+          fi
+
+      - name: Package AnyKernel3 zip
+        shell: bash
+        run: |
+          cd kernel_workspace
+          KVER="${{ steps.clone-kernel.outputs.kver }}"
+          IMG="${{ steps.compile.outputs.kernel_image }}"
+          for i in 1 2 3; do
+            git clone --depth=1 "${{ inputs.anykernel_repo }}" "$RUNNER_TEMP/ak3" && break
+            echo "::warning::AnyKernel3 clone attempt $i failed, retrying"
+            sleep 10
+          done
+          [ -f "$RUNNER_TEMP/ak3/tools/ak3-core.sh" ] || { echo "::error::AnyKernel3 would not clone or is not ak3 layout"; exit 1; }
+          cp "out/arch/arm64/boot/$IMG" "$RUNNER_TEMP/ak3/$IMG"
+          {
+            echo '# AnyKernel3 - kebab (OnePlus 8T)'
+            echo 'properties() {'
+            echo "kernel.string=${{ inputs.kernel_name }} (${KVER}) by @Dev_DcS@"
+            echo 'do.devicecheck=1'
+            echo 'do.modules=0'
+            echo 'do.systemless=1'
+            echo 'do.cleanup=1'
+            echo 'do.cleanuponabort=0'
+            i=1
+            for name in $(echo "${{ inputs.device_names }}" | tr ',' ' '); do
+              echo "device.name$i=$name"
+              i=$((i+1))
+            done
+            echo '}'
+            echo 'block=/dev/block/bootdevice/by-name/boot;'
+            echo '.is_slot_device=auto;'
+            echo 'ramdisk_compression=auto;'
+            echo 'patch_vbmeta_flag=auto;'
+            echo '. tools/ak3-core.sh;'
+            echo 'ui_print " ";'
+            echo 'dump_boot;'
+            echo 'write_boot;'
+            echo 'ui_print " " "  -> kebab nova kernel flashed";'
+          } > "$RUNNER_TEMP/ak3/anykernel.sh"
+          ZIP_NAME="kebab-${KVER}-SukiSU-Nova-AnyKernel3.zip"
+          (cd "$RUNNER_TEMP/ak3" && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          echo "[+] zip: $ZIP_NAME"
+
+      - name: Bundle KPM modules
+        if: ${{ inputs.enable_kpm }}
+        shell: bash
+        run: |
+          mkdir -p kpm_out
+          if compgen -G "$GITHUB_WORKSPACE/sources/kpms/*.kpm" > /dev/null; then
+            cp "$GITHUB_WORKSPACE"/sources/kpms/*.kpm kpm_out/
+            echo "[+] vendored KPMs along for the ride: $(cd kpm_out && ls *.kpm 2>/dev/null | tr '\n' ' ')"
+          else
+            echo "[i] no .kpm files in sources/kpms - Nova's manager loads KPM natively, drop modules there to ship them"
+          fi
+
+      - name: Upload KPM bundle
+        if: ${{ inputs.enable_kpm }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kebab-KPM
+          path: kpm_out/*
+          if-no-files-found: ignore
+
+      - name: BuildInfo & Upload
+        id: buildinfo
+        shell: bash
+        run: |
+          KVER="${{ steps.clone-kernel.outputs.kver }}"
+          SUSFS_STATE="off"
+          [ "${{ inputs.enable_susfs }}" = "true" ] && SUSFS_STATE="ON, verified in .config @ $(cat kernel_workspace/susfs_commit.txt 2>/dev/null || echo '?') (v1.5.5 kernel-4.19)" || true
+          cat << EOF > BuildInfo.txt
+          Device: OnePlus 8T (kebab, SD865 / kona)
+          Kernel: ${KVER} (${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }})
+          Root: SukiSU Nova builtin @ $(cat kernel_workspace/sukisu_commit.txt 2>/dev/null || echo '?')
+          Hooks: ${{ inputs.hook_mode }}
+          SUSFS: ${SUSFS_STATE}
+          KPM: ${{ inputs.enable_kpm }} (CONFIG_KPM verified in .config)
+          Wild patches: ${{ steps.wild.outputs.wild_applied || '0' }} applied / ${{ steps.wild.outputs.wild_skipped || '0' }} skipped
+          USB hardening: ${{ inputs.usb_hardening }} / proc-hide manager socket: ${{ inputs.hide_manager_socket }}
+          AOSP common merge: ${{ steps.merge-aosp.outputs.aosp_merge || 'off' }}
+          Blocked modules: unsupported here - SukiSU Nova does not ship module_blacklist (that is KernelSU mainline)
+          adb root: off / ksu dmesg: off / susfs log: off
+          Protection note: BBG and nv_guard stay Pixel-only - kebab has no tensor baseband or NV partition to guard. USB hardening, dmesg restrict and proc-hide are the kebab side of that job.
+          Signed: @Dev_DcS
+          EOF
+          ZIP_NAME="kebab-${KVER}-SukiSU-Nova-AnyKernel3.zip"
+          [ -f "$ZIP_NAME" ] || { echo "::error::expected $ZIP_NAME is missing before upload"; exit 1; }
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: "${{ steps.buildinfo.outputs.zip_name }}"
+          path: |
+            kebab-*-SukiSU-Nova-AnyKernel3.zip
+            BuildInfo.txt
+          if-no-files-found: error

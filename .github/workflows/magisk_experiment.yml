@@ -3,7 +3,10 @@ name: Build Magisk Family [EXPERIMENT forks] for Pixel 8-11 (init_boot.img patch
 
 permissions:
   contents: write
-  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 on:
   workflow_dispatch:
@@ -54,6 +57,10 @@ on:
         type: boolean
         default: false
 
+      bundle_kpm:
+        description: "Also fetch KPatch-Next-Module (adds KPM loading to the Magisk manager; needs CONFIG_KALLSYMS in the running kernel, which GKI stock has)."
+        type: boolean
+        default: true
       release_type:
         description: "Release Type"
         type: choice
@@ -203,6 +210,31 @@ jobs:
           Then open the ${{ inputs.magisk_fork }} manager and let it finish setup.
           Signed: @Dev_DcS
           EOF
+
+      - name: Fetch KPatch-Next-Module (KPM runtime for the manager)
+        if: ${{ inputs.bundle_kpm }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p kpm_out
+          if gh release download --repo KernelSU-Next/KPatch-Next-Module --pattern 'KPatch-Next-Module*.zip' --dir kpm_out 2>/dev/null; then
+            echo "[+] KPM runtime: $(ls kpm_out | tr '\n' ' ')"
+          else
+            echo "::warning::KPatch-Next-Module fetch failed - grab it from KernelSU-Next/KPatch-Next-Module releases by hand"
+          fi
+          if compgen -G "$GITHUB_WORKSPACE/sources/kpms/*.kpm" > /dev/null; then
+            cp "$GITHUB_WORKSPACE"/sources/kpms/*.kpm kpm_out/
+            echo "[+] vendored KPMs along for the ride: $(cd kpm_out && ls *.kpm 2>/dev/null | tr '\n' ' ')"
+          fi
+
+      - name: Upload KPM bundle
+        if: ${{ inputs.bundle_kpm }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: "${{ inputs.device_codename }}-${{ inputs.magisk_fork }}-KPM"
+          path: kpm_out/*
+          if-no-files-found: ignore
 
       - name: Upload patched init_boot
         uses: actions/upload-artifact@v4

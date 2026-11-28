@@ -2,7 +2,10 @@ name: Build FinaSU for Xiaomi (android16-6.12, WildKernels + SUSFS + Integrity)
 
 permissions:
   contents: write
-  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 on:
   workflow_dispatch:
@@ -25,19 +28,12 @@ on:
         type: string
         default: ""
       page_size:
-        description: "ARM64 page size - keep 4k unless your Pixel 10 runs 16KB pages (check: getconf PAGE_SIZE). Wrong value won't boot."
+        description: "ARM64 page size - keep 4k unless the device runs 16KB pages (check: getconf PAGE_SIZE). Wrong value won't boot."
         type: choice
         options:
           - 4k
           - 16k
         default: 4k
-      build_variant:
-        description: "Pipeline Mode (standalone multi-version matrix or hook into WildKernels fork actions)"
-        type: choice
-        options:
-          - standalone-matrix
-          - wildkernels-fork-pipeline
-        default: standalone-matrix
       release_type:
         description: "Release Type"
         type: choice
@@ -57,6 +53,18 @@ on:
 
       enable_susfs:
         description: "Enable SUSFS (FinaSU integrates it natively; leave ON for integrity hiding)"
+        type: boolean
+        default: true
+      susfs_ref:
+        description: "SUSFS commit/tag/branch to pin before patching (blank = tip of the gki-* branch). The exact commit used is written into BuildInfo."
+        type: string
+        default: ""
+      block_modules:
+        description: "Vendor modules to keep from loading at boot, comma-separated (e.g. 'badmod,evilmod'). Baked into the boot cmdline as kernelsu.block_modules= when the AnyKernel3 zip flashes. Needs a driver shipping module_blacklist (KernelSU mainline, FinaSU, current KernelSU-Next)."
+        type: string
+        default: ""
+      bundle_kpm:
+        description: "Also fetch KPatch-Next-Module (adds KPM loading to KernelSU/Magisk managers; needs CONFIG_KALLSYMS_ALL, which the build sets and then verifies)."
         type: boolean
         default: true
       enable_nomount:
@@ -140,7 +148,6 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-        continue-on-error: true
 
       - name: Build Dynamic Matrix JSON
         id: set-matrix
@@ -416,79 +423,9 @@ jobs:
               out.write(f"matrix={matrix_json}\n")
           EOF
 
-  build-fork-pipeline:
-    name: "Fork Pipeline: ${{ matrix.kernel_version }} (${{ matrix.lts_version }})"
-    needs: generate-matrix
-    if: ${{ inputs.build_variant == 'wildkernels-fork-pipeline' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
-    steps:
-      - name: Checkout WildKernels Repository
-        uses: actions/checkout@v4
-
-      - name: Inject Mosey Extended Driver Hook into .github/actions/build-kernel
-        if: ${{ inputs.mosey_mode != 'disabled' }}
-        shell: bash
-        run: |
-          mkdir -p .github/mosey
-          git clone --depth=1 https://github.com/thelok1s/mosey-extended.git /tmp/mosey_extended || true
-
-          if [ -f /tmp/mosey_extended/agy/ksu_wonder_module/mosey_wonder/wonder_mosey_wild.c ]; then
-            cp -f /tmp/mosey_extended/agy/ksu_wonder_module/mosey_wonder/wonder_mosey_wild.c .github/mosey/wonder_mosey_wild.c
-          elif [ -f /tmp/mosey_extended/system/vendor/bin/wonder/wonder_mosey_wild.c ]; then
-            cp -f /tmp/mosey_extended/system/vendor/bin/wonder/wonder_mosey_wild.c .github/mosey/wonder_mosey_wild.c
-          fi
-
-          cat << 'EOF' > .github/mosey/inject_mosey.sh
-          #!/usr/bin/env bash
-          set -euo pipefail
-          KSRC_DIR="${1:-common}"
-          MOSEY_MODE="${2:-both}"
-          DEFAULT_MAC="${3:-6a:b0:5d:c7:27:3d}"
-          ENABLE_NLMON="${4:-true}"
-
-          if [ ! -d "$KSRC_DIR/drivers/net/wireless" ]; then
-            exit 0
-          fi
-
-          if [ -f "$GITHUB_WORKSPACE/.github/mosey/wonder_mosey_wild.c" ]; then
-            cp -f "$GITHUB_WORKSPACE/.github/mosey/wonder_mosey_wild.c" "$KSRC_DIR/drivers/net/wireless/wonder_mosey_wild.c"
-            sed -i "s/6a:b0:5d:c7:27:3d/${DEFAULT_MAC}/g" "$KSRC_DIR/drivers/net/wireless/wonder_mosey_wild.c"
-          fi
-
-          if ! grep -q "wonder_mosey_wild" "$KSRC_DIR/drivers/net/wireless/Makefile"; then
-            if [ "$MOSEY_MODE" = "module" ]; then
-              echo "obj-m += wonder_mosey_wild.o" >> "$KSRC_DIR/drivers/net/wireless/Makefile"
-            else
-              echo "obj-y += wonder_mosey_wild.o" >> "$KSRC_DIR/drivers/net/wireless/Makefile"
-            fi
-          fi
-
-          # cfg80211/mac80211 are NOT forced into the image on GKI (they are
-          # vendor modules); the wonder phy loads against the device's own
-          # cfg80211. Nothing to add to the defconfig here.
-          :
-          EOF
-          chmod +x .github/mosey/inject_mosey.sh
-
-          if [ -f .github/actions/build-kernel/action.yml ]; then
-            sed -i 's|tools/bazel|bash "$GITHUB_WORKSPACE/.github/mosey/inject_mosey.sh" common "${{ inputs.mosey_mode }}" "${{ inputs.mosey_mac_addr }}" "${{ inputs.enable_nlmon }}" \&\& tools/bazel|g' .github/actions/build-kernel/action.yml
-          fi
-
-      - name: Run WildKernels Build Action
-        if: hashFiles('.github/actions/build-kernel/action.yml') != ''
-        uses: ./.github/actions/build-kernel
-        with:
-          version: ${{ matrix.kernel_version }}
-          page_size: ${{ inputs.page_size }}
-          allow_version_mismatch: ${{ inputs.allow_version_mismatch }}
-
   build-all-versions-mosey:
     name: "Build ${{ matrix.kernel_version }} (${{ matrix.lts_version }} | ${{ matrix.root_variant }} + Mosey)"
     needs: generate-matrix
-    if: ${{ inputs.build_variant == 'standalone-matrix' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -497,7 +434,6 @@ jobs:
     steps:
       - name: Checkout WildKernels Fork Repository (for finasu_compat / bakasu_compat / susfs scripts)
         uses: actions/checkout@v4
-        continue-on-error: true
 
       - name: Maximize Runner Disk Space
         shell: bash
@@ -527,7 +463,7 @@ jobs:
           path: |
             ~/.cache/bazel
             ~/.cache/ccache
-          key: wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-${{ github.run_id }}
+          key: wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}
           restore-keys: |
             wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-
             wildkernel-mosey-${{ matrix.kernel_version }}-
@@ -579,19 +515,21 @@ jobs:
             git clone --depth=1 https://github.com/WildKernels/kernel_patches.git wild_patches
           fi
           V_SUSFS="$GITHUB_WORKSPACE/sources/susfs4ksu"
-          if [ "${{ matrix.susfs_branch }}" = "gki-android15-6.6" ] && [ -d "$V_SUSFS/kernel_patches" ]; then
-            echo "[+] Using vendored susfs4ksu (6.6, pinned to the FinaSU commit)"
+          if [ -f "$V_SUSFS/kernel_patches/50_add_susfs_in_${{ matrix.susfs_branch }}.patch" ]; then
+            echo "[+] Using vendored susfs4ksu from repo (FinaSU-pinned v2.3.0)"
             rm -rf susfs4ksu && cp -a "$V_SUSFS" susfs4ksu
           else
-            git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || \
-              git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://github.com/ShirkNeko/susfs4ksu.git susfs4ksu || true
+            if ! git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu; then
+              git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://github.com/ShirkNeko/susfs4ksu.git susfs4ksu || { echo "::error::susfs4ksu would not clone from either mirror"; exit 1; }
+            fi
             if [ "${{ matrix.susfs_branch }}" = "gki-android15-6.6" ] && [ -d susfs4ksu/.git ]; then
               SUSFS_PIN="4a4cb1be85a4694372d3efb9420de69982eac29a"
               git -C susfs4ksu fetch --unshallow 2>/dev/null || git -C susfs4ksu fetch --depth=100 origin "${{ matrix.susfs_branch }}" 2>/dev/null || true
               if git -C susfs4ksu checkout -q "$SUSFS_PIN" 2>/dev/null; then
                 echo "[+] SUSFS pinned to FinaSU-compatible commit ${SUSFS_PIN:0:10}"
               else
-                echo "::warning::could not pin SUSFS to $SUSFS_PIN"
+                echo "::error::could not pin SUSFS to $SUSFS_PIN - FinaSU on unpinned susfs is a bootloop risk, not a warning"
+                exit 1
               fi
             fi
           fi
@@ -624,7 +562,7 @@ jobs:
               else
                 ROOT_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
                 ROOT_DIR="KernelSU-Next"
-                ROOT_BRANCH="next"
+                ROOT_BRANCH=""
               fi
               ;;
             KernelSU)
@@ -655,7 +593,7 @@ jobs:
               echo "::warning::could not pin FinaSU to ${FINASU_PIN:0:10}; building default branch tip"
             fi
           elif [ -n "$ROOT_BRANCH" ]; then
-            git clone --depth=1 -b "$ROOT_BRANCH" "$ROOT_REPO" "$ROOT_DIR" || git clone --depth=1 "$ROOT_REPO" "$ROOT_DIR"
+            git clone --depth=1 -b "$ROOT_BRANCH" "$ROOT_REPO" "$ROOT_DIR" || { echo "::error::branch '$ROOT_BRANCH' not found on $ROOT_REPO - not silently substituting whatever the default branch is"; exit 1; }
           else
             git clone --depth=1 "$ROOT_REPO" "$ROOT_DIR"
           fi
@@ -710,52 +648,56 @@ jobs:
           KVER_SHORT="${{ matrix.kver }}"
           SUBLEVEL="${{ steps.sync-kernel.outputs.resolved_sublevel }}"
 
-          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" != "KowSU" ] && [ -d "$SUSFS_DIR/kernel_patches" ]; then
-            echo "[+] Copying SUSFS fs/ and include/linux/ sources..."
-            cp -rf "$SUSFS_DIR/kernel_patches/fs/"* common/fs/ || true
-            cp -rf "$SUSFS_DIR/kernel_patches/include/linux/"* common/include/linux/ || true
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            if [ -n "${{ inputs.susfs_ref }}" ]; then
+              if [ -d "$SUSFS_DIR/.git" ]; then
+                git -C "$SUSFS_DIR" fetch --depth=1 origin "${{ inputs.susfs_ref }}" 2>/dev/null || git -C "$SUSFS_DIR" fetch --unshallow origin
+                git -C "$SUSFS_DIR" checkout -q FETCH_HEAD 2>/dev/null || git -C "$SUSFS_DIR" checkout -q "${{ inputs.susfs_ref }}" || { echo "::error::susfs_ref '${{ inputs.susfs_ref }}' not resolvable in susfs4ksu"; exit 1; }
+              else
+                echo "::warning::susfs_ref set but susfs4ksu is vendored (no .git) - ref ignored"
+              fi
+            fi
+            { git -C "$SUSFS_DIR" rev-parse HEAD 2>/dev/null || echo "vendored sources/susfs4ksu"; } > "$GITHUB_WORKSPACE/kernel_workspace/susfs_commit.txt"
 
-            case "${{ matrix.root_variant }}" in
-              KernelSU)
-                if [ -d "$SUSFS_DIR/kernel_patches/KernelSU" ]; then
-                  for kp in "$SUSFS_DIR"/kernel_patches/KernelSU/*.patch; do
-                    [ -f "$kp" ] && (cd KernelSU && patch -p1 --forward --fuzz=3 < "$kp") || true
-                  done
-                fi
-                ;;
-              BakaSU)
-                if [ -f "$GITHUB_WORKSPACE/.github/actions/susfs/bakasu_compat/apply.sh" ]; then
-                  bash "$GITHUB_WORKSPACE/.github/actions/susfs/bakasu_compat/apply.sh" BakaSU "${{ matrix.kernel_version }}" "${SUBLEVEL}" || true
-                fi
-                ;;
-              *)
-                echo "[+] ${{ matrix.root_variant }}: native SUSFS, kernel-side 50_add only (no 10_enable / no compat)"
-                ;;
-            esac
+            SUSFS_PATCH="$SUSFS_DIR/kernel_patches/50_add_susfs_in_${{ matrix.susfs_branch }}.patch"
+            if [ ! -f "$SUSFS_PATCH" ]; then
+              echo "::error::SUSFS: no kernel patch for ${{ matrix.susfs_branch }} (expected $(basename "$SUSFS_PATCH"))"
+              exit 1
+            fi
+            echo "[+] Copying SUSFS fs/ and include/linux/ sources..."
+            cp -rf "$SUSFS_DIR/kernel_patches/fs/"* common/fs/
+            cp -rf "$SUSFS_DIR/kernel_patches/include/linux/"* common/include/linux/
+
 
             cd common
-            for p in "$SUSFS_DIR"/kernel_patches/50_add_susfs_in_gki-*.patch; do
-              [ -f "$p" ] || continue
-              awk '/^diff --git a\/fs\/proc\/task_mmu\.c /{skip=1; next} /^diff --git /{skip=0} !skip' "$p" > "$RUNNER_TEMP/susfs_x.patch"
-              patch -p1 --forward --fuzz=3 < "$RUNNER_TEMP/susfs_x.patch" || true
-              echo "[+] applied SUSFS 50_add (task_mmu.c section skipped for 6.12 LTS safety)"
-            done
 
+            awk '/^diff --git a\/fs\/proc\/task_mmu\.c /{skip=1; next} /^diff --git /{skip=0} !skip' "$SUSFS_PATCH" > "$RUNNER_TEMP/susfs_x.patch"
+            echo "[+] Applying $(basename "$SUSFS_PATCH") (task_mmu.c hunk intentionally skipped: no /proc maps hiding on this one)"
+            if ! patch -p1 --forward --dry-run < "$RUNNER_TEMP/susfs_x.patch" >/dev/null; then
+              echo "::error::SUSFS patch does not fit this tree (${{ matrix.gki_branch }}, sublevel $SUBLEVEL) - build the LTS tip or pin susfs_ref"
+              exit 1
+            fi
+            patch -p1 --forward < "$RUNNER_TEMP/susfs_x.patch"
 
-            case "$KVER_SHORT" in
-              5.10|5.15) [ -f "$PATCH_DIR/gki_ptrace.patch" ] && patch -p1 --forward --fuzz=3 < "$PATCH_DIR/gki_ptrace.patch" || true ;;
-            esac
-
-            case "$KVER_SHORT" in
-              5.10|5.15) U="$PATCH_DIR/common/unicode_bypass_fix_6.1-.patch" ;;
-              *)         U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch" ;;
-            esac
-            [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
           else
             cd common
           fi
 
-          find . \( -name "*.rej" -o -name "*.orig" \) -delete || true
+
+          case "$KVER_SHORT" in
+            5.10|5.15) [ -f "$PATCH_DIR/gki_ptrace.patch" ] && patch -p1 --forward --fuzz=3 < "$PATCH_DIR/gki_ptrace.patch" || true ;;
+          esac
+
+          case "$KVER_SHORT" in
+            5.10|5.15) U="$PATCH_DIR/common/unicode_bypass_fix_6.1-.patch" ;;
+            *)         U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch" ;;
+          esac
+          [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
+          if find . -name "*.rej" | grep -q .; then
+            echo "::warning::tolerated patches left rejects behind:"
+            find . -name "*.rej" | sed 's/^/  reject: /'
+          fi
+          find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
           if [ "${{ (inputs.security_guards == 'bbg' || inputs.security_guards == 'bbg+nv') && 'true' || 'false' }}" = "true" ]; then
             echo "[+] Integrating Baseband Guard (BBG)..."
@@ -906,7 +848,11 @@ jobs:
             fi
           fi
 
-          find . \( -name "*.rej" -o -name "*.orig" \) -delete || true
+          if find . -name "*.rej" | grep -q .; then
+            echo "::warning::tolerated patches left rejects behind:"
+            find . -name "*.rej" | sed 's/^/  reject: /'
+          fi
+          find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
       - name: Prepare Mosey wonder driver source (out-of-tree, cfg80211-only)
         if: ${{ inputs.mosey_mode != 'disabled' }}
@@ -1384,7 +1330,7 @@ jobs:
             set_kconfig CONFIG_KALLSYMS_ALL y
             set_kconfig CONFIG_KPROBES y
           fi
-          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" != "KowSU" ] && [ -f fs/susfs.c ]; then
+          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" != "KowSU" ] && [ "${{ matrix.root_variant }}" != "NoRoot" ]; then
             set_kconfig CONFIG_KSU_SUSFS y
             set_kconfig CONFIG_KSU_SUSFS_SUS_PATH y
             set_kconfig CONFIG_KSU_SUSFS_SUS_MOUNT y
@@ -1477,6 +1423,21 @@ jobs:
             ccache -M 12G || true
             LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 DIST_DIR="$GITHUB_WORKSPACE/kernel_workspace/out/dist" build/build.sh
           fi
+
+      - name: Verify SUSFS made it into the build
+        if: ${{ inputs.enable_susfs == 'true' && matrix.root_variant != 'KowSU' && matrix.root_variant != 'NoRoot' }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify susfs, refusing to guess"; exit 1; }
+          grep -q "^CONFIG_KSU_SUSFS=y" "$cfg" || { echo "::error::CONFIG_KSU_SUSFS is not in $cfg - the driver offers no such symbol, so susfs.o never compiled. This would have shipped as a 'susfs' build with zero susfs in it."; exit 1; }
+          if [ "${{ inputs.bundle_kpm }}" = "true" ]; then
+            grep -q "^CONFIG_KALLSYMS_ALL=y" "$cfg" || { echo "::error::bundle_kpm asked but CONFIG_KALLSYMS_ALL didn't stick - a KPM runtime would starve on this kernel"; exit 1; }
+          fi
+          obj="$(find -L bazel-bin out -name 'susfs*.o' -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$obj" ] || { echo "::error::config claims susfs but no susfs object exists in the output tree - something's lying"; exit 1; }
+          echo "[+] susfs verified in the walls: CONFIG_KSU_SUSFS=y and $(basename "$obj") on disk"
 
       - name: Build & Package Mosey wonder KSU Module (out-of-tree `.ko`)
         id: mosey
@@ -1694,15 +1655,33 @@ jobs:
           fi
 
           KVER_FULL="${{ steps.sync-kernel.outputs.resolved_kver }}"
+          BLOCK_LIST="$(printf '%s' "${{ inputs.block_modules }}" | tr -cd 'A-Za-z0-9._,-')"
+          if [ -n "$BLOCK_LIST" ]; then
+            sed -i "/^write_boot;/i patch_cmdline 'kernelsu.block_modules' 'kernelsu.block_modules=$BLOCK_LIST'" AnyKernel3/anykernel.sh
+            grep -q "kernelsu.block_modules=$BLOCK_LIST" AnyKernel3/anykernel.sh || { echo "::error::could not wire block_modules into anykernel.sh"; exit 1; }
+            echo "[+] block list for the boot police: $BLOCK_LIST"
+          fi
+
           ZIP_NAME="${KVER_FULL}-${{ matrix.kernel_version }}-lts-${{ matrix.root_variant }}-Mosey-AnyKernel3.zip"
           (cd AnyKernel3 && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+
+          SUSFS_STATE="off"
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            case "${{ matrix.root_variant }}" in
+              KowSU)  SUSFS_STATE="off (KowSU driver has no susfs glue)" ;;
+              NoRoot) SUSFS_STATE="off (no driver, nothing to hide in)" ;;
+              *)      SUSFS_STATE="ON, verified in .config @ $(cat kernel_workspace/susfs_commit.txt 2>/dev/null || echo '?')" ;;
+            esac
+          fi
 
           cat << EOF > BuildInfo.txt
           Kernel Family: ${{ matrix.kernel_version }}
           Resolved Kernel Version: ${KVER_FULL}
           Page Size: ${{ inputs.page_size }}
           Manifest Branch: ${{ matrix.manifest_branch }}
-          SUSFS Branch: ${{ matrix.susfs_branch }} (Enabled: ${{ inputs.enable_susfs }})
+          SUSFS: ${SUSFS_STATE} (${{ matrix.susfs_branch }})
+          Blocked modules: ${BLOCK_LIST:-none}
+          KPM runtime zip: ${{ inputs.bundle_kpm }}
           Root Implementation: ${{ matrix.root_variant }}
           NoMount / TMPFS ACL: ${{ inputs.enable_nomount }}
           Baseband Guard (BBG): ${{ (inputs.security_guards == 'bbg' || inputs.security_guards == 'bbg+nv') && 'true' || 'false' }}
@@ -1720,6 +1699,7 @@ jobs:
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
           path: "*-AnyKernel3.zip"
+          if-no-files-found: error
 
       - name: Upload BuildInfo & Mosey Companion Bundle
         uses: actions/upload-artifact@v4
@@ -1761,6 +1741,31 @@ jobs:
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Manager"
           path: managers/*.apk
+
+      - name: Fetch KPatch-Next-Module (KPM runtime for the manager)
+        if: ${{ inputs.bundle_kpm }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p kpm_out
+          if gh release download --repo KernelSU-Next/KPatch-Next-Module --pattern 'KPatch-Next-Module*.zip' --dir kpm_out 2>/dev/null; then
+            echo "[+] KPM runtime: $(ls kpm_out | tr '\n' ' ')"
+          else
+            echo "::warning::KPatch-Next-Module fetch failed - grab it from KernelSU-Next/KPatch-Next-Module releases by hand"
+          fi
+          if compgen -G "$GITHUB_WORKSPACE/sources/kpms/*.kpm" > /dev/null; then
+            cp "$GITHUB_WORKSPACE"/sources/kpms/*.kpm kpm_out/
+            echo "[+] vendored KPMs along for the ride: $(cd kpm_out && ls *.kpm 2>/dev/null | tr '\n' ' ')"
+          fi
+
+      - name: Upload KPM bundle
+        if: ${{ inputs.bundle_kpm }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-KPM"
+          path: kpm_out/*
+          if-no-files-found: ignore
 
       - name: Fetch NoMount module
         if: ${{ true }}
