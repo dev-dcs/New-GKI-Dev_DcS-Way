@@ -40,7 +40,7 @@ on:
           - 16k
         default: 4k
       root_variant:
-        description: "Root solution to build in. FinaSU is the vendored default; the rest are cloned from upstream. NoRoot = plain GKI, no manager (needs enable_susfs OFF - no driver, nothing to configure susfs through). 'All' builds FinaSU + the 5 KernelSU-family variants in parallel (NoRoot only when picked on its own)."
+        description: "Root solution to build in. FinaSU is the vendored default; the rest are cloned from upstream. 'All' builds FinaSU + the 5 KernelSU-family variants in parallel. SUSFS is mandatory on every variant - that is the point of this workflow."
         type: choice
         options:
           - FinaSU
@@ -49,7 +49,6 @@ on:
           - SukiSU-Ultra
           - BakaSU
           - KowSU
-          - NoRoot
           - All
         default: FinaSU
       release_type:
@@ -69,10 +68,6 @@ on:
         type: boolean
         default: false
 
-      enable_susfs:
-        description: "Enable SUSFS (FinaSU integrates it natively; leave ON for integrity hiding)"
-        type: boolean
-        default: true
       susfs_ref:
         description: "SUSFS commit/tag/branch to pin before patching (blank = tip of the gki-* branch). The exact commit used is written into BuildInfo."
         type: string
@@ -126,13 +121,12 @@ on:
         default: true
 
       mosey_mode:
-        description: "Mosey Extended (wonder_mosey_wild) Driver Integration Mode"
+        description: "Mosey Extended (wonder_mosey_wild) Driver Integration Mode - always on, pick how it integrates, not if"
         type: choice
         options:
           - builtin
           - module
           - both
-          - disabled
         default: both
       mosey_mac_addr:
         description: "Default Locally-Administered MAC for Mosey wonder0 (NL80211 vendor subcmd 5)"
@@ -626,10 +620,6 @@ jobs:
           rm -rf "$DRIVERS_DIR/kernelsu"
 
           VARIANT="${{ matrix.root_variant }}"
-          if [ "$VARIANT" = "NoRoot" ]; then
-            echo "[i] NoRoot: GKI + SUSFS with no KernelSU driver (CONFIG_KSU stays off)"
-            exit 0
-          fi
 
           ROOT_BRANCH=""
           case "$VARIANT" in
@@ -639,11 +629,7 @@ jobs:
             SukiSU-Ultra)  ROOT_REPO="https://github.com/SukiSU-Ultra/SukiSU-Ultra.git";  ROOT_DIR="SukiSU-Ultra";  ROOT_BRANCH="main" ;;
             KowSU)         ROOT_REPO="https://github.com/KOWX712/KernelSU.git";           ROOT_DIR="KowSU";         ROOT_BRANCH="master" ;;
             KernelSU-Next)
-              if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-                ROOT_REPO="https://github.com/pershoot/KernelSU-Next.git";  ROOT_DIR="KernelSU-Next"; ROOT_BRANCH="dev-susfs"
-              else
-                ROOT_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"; ROOT_DIR="KernelSU-Next"; ROOT_BRANCH=""
-              fi ;;
+              ROOT_REPO="https://github.com/pershoot/KernelSU-Next.git";  ROOT_DIR="KernelSU-Next"; ROOT_BRANCH="dev-susfs" ;;
             *) echo "::error::unknown root_variant '$VARIANT'"; exit 1 ;;
           esac
 
@@ -713,13 +699,7 @@ jobs:
           KVER_SHORT="${{ matrix.kver }}"
           SUBLEVEL="${{ steps.sync-kernel.outputs.resolved_sublevel }}"
 
-          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" = "NoRoot" ]; then
-            echo "::error::NoRoot + enable_susfs: with no KSU driver there is no KSU_SUSFS Kconfig, so fs/susfs.c never compiles - the zip would be plain GKI wearing a susfs nametag. Turn susfs off or pick a root variant."
-            exit 1
-          fi
-
-
-          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" != "KowSU" ]; then
+          if [ "${{ matrix.root_variant }}" != "KowSU" ]; then
             if [ -n "${{ inputs.susfs_ref }}" ]; then
               if [ -d "$SUSFS_DIR/.git" ]; then
                 git -C "$SUSFS_DIR" fetch --depth=1 origin "${{ inputs.susfs_ref }}" 2>/dev/null || git -C "$SUSFS_DIR" fetch --unshallow origin
@@ -758,7 +738,6 @@ jobs:
                 ;;
             esac
 
-
             cd common
 
             echo "[+] Applying $(basename "$SUSFS_PATCH")"
@@ -769,12 +748,9 @@ jobs:
             patch -p1 --forward < "$SUSFS_PATCH"
 
           else
-            if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-              echo "::warning::KowSU has no SUSFS glue in its driver - building without SUSFS (this is not the susfs build you're looking for)"
-            fi
+            echo "::warning::KowSU has no SUSFS glue in its driver - building without SUSFS (this is not the susfs build you're looking for)"
             cd common
           fi
-
 
           U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch"
           [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
@@ -1073,7 +1049,7 @@ jobs:
           find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
       - name: Prepare Mosey wonder driver source (out-of-tree, cfg80211-only)
-        if: ${{ inputs.mosey_mode != 'disabled' }}
+
         shell: bash
         run: |
           set -euo pipefail
@@ -1565,7 +1541,7 @@ jobs:
             set_kconfig CONFIG_KALLSYMS_ALL y
             set_kconfig CONFIG_KPROBES y
           fi
-          if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" != "KowSU" ] && [ "${{ matrix.root_variant }}" != "NoRoot" ]; then
+          if [ "${{ matrix.root_variant }}" != "KowSU" ] && [ "${{ matrix.root_variant }}" != "NoRoot" ]; then
             set_kconfig CONFIG_KSU_SUSFS y
             set_kconfig CONFIG_KSU_SUSFS_SUS_PATH y
             set_kconfig CONFIG_KSU_SUSFS_SUS_MOUNT y
@@ -1658,7 +1634,6 @@ jobs:
             set_kconfig CONFIG_NTSYNC y
           fi
 
-
           sed -i 's/check_defconfig//' build.config.gki* || true
           sed -i 's/TRIM_NONLISTED_KMI=1/TRIM_NONLISTED_KMI=0/g' build.config.gki* || true
           sed -i 's/KMI_SYMBOL_LIST_STRICT_MODE=1/KMI_SYMBOL_LIST_STRICT_MODE=0/g' build.config.gki* || true
@@ -1686,7 +1661,6 @@ jobs:
           if [ -f "$KLEAF_CK" ]; then
             sed -i 's/"match" if pre_defconfig_fragments else "minimized"/"disabled"/' "$KLEAF_CK" || true
           fi
-
 
       - name: Compile Kernel (${{ matrix.kernel_version }} - Auto Bazel / build.sh Dispatch)
         shell: bash
@@ -1819,7 +1793,7 @@ jobs:
           fi
 
       - name: Verify SUSFS made it into the build
-        if: ${{ inputs.enable_susfs == 'true' && matrix.root_variant != 'KowSU' && matrix.root_variant != 'NoRoot' }}
+        if: ${{ matrix.root_variant != 'KowSU' }}
         shell: bash
         run: |
           cd kernel_workspace
@@ -1835,7 +1809,7 @@ jobs:
 
       - name: Build & Package Mosey wonder KSU Module (out-of-tree `.ko`)
         id: mosey
-        if: ${{ inputs.mosey_mode != 'disabled' }}
+
         continue-on-error: true
         working-directory: ${{ github.workspace }}/kernel_workspace
         shell: bash
@@ -2016,7 +1990,7 @@ jobs:
           unzip -l "$ZIP" | tail -25
 
       - name: Upload Mosey module
-        if: ${{ inputs.mosey_mode != 'disabled' && steps.mosey.outputs.built == '1' }}
+        if: ${{ steps.mosey.outputs.built == '1' }}
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -2108,14 +2082,11 @@ jobs:
           ZIP_NAME="${KVER_FULL}-${{ matrix.kernel_version }}${PS_TAG}-${{ matrix.root_variant }}-Mosey-AnyKernel3.zip"
           (cd AnyKernel3 && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
 
-          SUSFS_STATE="off"
-          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-            case "${{ matrix.root_variant }}" in
-              KowSU)  SUSFS_STATE="off (KowSU driver has no susfs glue)" ;;
-              NoRoot) SUSFS_STATE="off (no driver, nothing to hide in)" ;;
-              *)      SUSFS_STATE="ON, verified in .config @ $(cat kernel_workspace/susfs_commit.txt 2>/dev/null || echo '?')" ;;
-            esac
-          fi
+          SUSFS_STATE="on"
+          case "${{ matrix.root_variant }}" in
+            KowSU)  SUSFS_STATE="off (KowSU driver has no susfs glue)" ;;
+            *)      SUSFS_STATE="ON, verified in .config @ $(cat kernel_workspace/susfs_commit.txt 2>/dev/null || echo '?')" ;;
+          esac
 
           cat << EOF > BuildInfo.txt
           Kernel Family: ${{ matrix.kernel_version }}
