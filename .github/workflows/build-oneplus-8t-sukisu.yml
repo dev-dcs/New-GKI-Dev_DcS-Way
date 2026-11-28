@@ -204,11 +204,40 @@ jobs:
           cp -rf susfs4ksu/kernel_patches/fs/* fs/
           cp -rf susfs4ksu/kernel_patches/include/linux/* include/linux/
           [ -f fs/susfs.c ] || { echo "::error::susfs fs/ sources did not land"; exit 1; }
-          if ! patch -p1 --dry-run < "$SUSFS_PATCH" >/dev/null; then
-            echo "::error::50_add_susfs_in_kernel-4.19.patch does not fit this tree - kebab's vendor fs/ is not the AOSP fs/ this patch expects. Fix the rejects by hand or turn enable_susfs off."
-            exit 1
+          if patch -p1 --dry-run < "$SUSFS_PATCH" >/dev/null 2>&1; then
+            patch -p1 < "$SUSFS_PATCH" || { echo "::error::susfs patch failed on apply after a clean dry-run"; exit 1; }
+          else
+            echo "[i] stock susfs patch does not fit this fs/ - kebab's 4.19 has the fs_context mount API, trying the CAF adaptation"
+            ADAPT="$GITHUB_WORKSPACE/kernel-patches/susfs-kebab/0001-caf-fscontext-mount-api.patch"
+            [ -f "$ADAPT" ] || { echo "::error::susfs patch does not fit and kernel-patches/susfs-kebab/0001-caf-fscontext-mount-api.patch is missing from the repo checkout - hand-port the rejects or turn susfs off"; exit 1; }
+            python3 - "$SUSFS_PATCH" "$RUNNER_TEMP/susfs_stripped.patch" << 'PYEOF'
+          import re, sys, pathlib
+          t = pathlib.Path(sys.argv[1]).read_text()
+          drop = {"fs/namespace.c", "fs/proc/task_mmu.c", "include/linux/mount.h"}
+          out, cur, keep = [], [], True
+          for line in t.splitlines(keepends=True):
+              m = re.match(r"diff --git a/(\S+) b/", line)
+              if m:
+                  if cur and keep: out.extend(cur)
+                  cur = [line]
+                  keep = m.group(1) not in drop
+              else:
+                  cur.append(line)
+          if cur and keep: out.extend(cur)
+          pathlib.Path(sys.argv[2]).write_text("".join(out))
+          print("[i] stripped fs/namespace.c, fs/proc/task_mmu.c, include/linux/mount.h - the adaptation owns those")
+          PYEOF
+            patch -p1 --dry-run < "$RUNNER_TEMP/susfs_stripped.patch" >/dev/null \
+              || { echo "::error::even the stripped susfs patch rejects - this tree is further from AOSP than the adaptation covers, hand-port needed"; exit 1; }
+            patch -p1 < "$RUNNER_TEMP/susfs_stripped.patch"
+            patch -p1 --dry-run < "$ADAPT" >/dev/null \
+              || { echo "::error::kebab adaptation does not fit - the kernel source moved under it, hand-port fs/namespace.c, fs/proc/task_mmu.c and include/linux/mount.h"; exit 1; }
+            patch -p1 < "$ADAPT" || { echo "::error::adaptation failed on apply after a clean dry-run"; exit 1; }
+            grep -q "CL_COPY_MNT_NS" fs/namespace.c || { echo "::error::adaptation applied but CL_COPY_MNT_NS is missing"; exit 1; }
+            grep -q "susfs_mnt_id_backup" include/linux/mount.h || { echo "::error::adaptation applied but vfsmount has no susfs_mnt_id_backup"; exit 1; }
+            grep -q "bool should_spoof" fs/namespace.c || { echo "::error::adaptation applied but alloc_vfsmnt stayed 1-arg - compile would explode"; exit 1; }
+            echo "[+] susfs in via the kebab adaptation (fs_context mount API honored, no fuzz hacks)"
           fi
-          patch -p1 < "$SUSFS_PATCH" || { echo "::error::susfs patch failed on apply after a clean dry-run"; exit 1; }
           grep -q "susfs" fs/Makefile || { echo "::error::fs/Makefile has no susfs entry after patching"; exit 1; }
           echo "[+] SUSFS kernel side in @ $(cut -c1-10 ../susfs_commit.txt) (v1.5.5, the last of the non-GKI line)"
 
