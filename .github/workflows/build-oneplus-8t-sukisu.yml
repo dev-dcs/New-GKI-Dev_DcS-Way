@@ -300,7 +300,9 @@ jobs:
         run: |
           cd kernel_workspace
           export PATH="$TC_DIR/bin:$PATH"
-          make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- ${{ inputs.defconfigs }}
+          echo "[i] host tools build with the system gcc/ld - proton clang-13's bundled ld chokes on the runner's .relr.dyn, the target still gets the full clang"
+          make O=out ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTLD=/usr/bin/ld \
+            CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- ${{ inputs.defconfigs }}
           CFG="scripts/config --file out/.config"
           $CFG -e KSU -e SECURITY_DMESG_RESTRICT -e KSU_NOPRINTK -d KSU_DEBUG -d KSU_FEATURE_ADBROOT
           [ "${{ inputs.hook_mode }}" = "branch_link" ] && $CFG -e KSU_HACK_ARM64_BRANCH_LINK || true
@@ -314,7 +316,8 @@ jobs:
                  -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -e KSU_SUSFS_OPEN_REDIRECT \
                  -e KSU_SUSFS_SUS_MAP -d KSU_SUSFS_ENABLE_LOG
           fi
-          make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- olddefconfig
+          make O=out ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTLD=/usr/bin/ld \
+            CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- olddefconfig
           echo "[i] kconfig wish list applied - olddefconfig keeps what this tree actually has, the verify step checks the deal-breakers"
 
       - name: Compile kernel
@@ -323,7 +326,7 @@ jobs:
         run: |
           cd kernel_workspace
           export PATH="$TC_DIR/bin:$PATH"
-          MAKEFLAGS="O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu-"
+          MAKEFLAGS="O=out ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTLD=/usr/bin/ld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu-"
           if ! make $MAKEFLAGS -j"$(nproc)" 2>&1 | tee ../build.log; then
             echo "::error::kernel compile failed - last 60 lines of the log:"
             tail -n 60 ../build.log
