@@ -46,7 +46,7 @@ on:
           - FinaSU
           - KernelSU-Next
           - KernelSU
-          - SukiSU-Ultra
+          - SukiSU-Nova
           - BakaSU
           - KowSU
           - All
@@ -182,7 +182,7 @@ jobs:
           req_kmi = "${{ inputs.kmi_generation }}".strip().lower() or "auto"
           req_root = "${{ inputs.root_variant }}"
           if req_root == "All":
-              roots = ["FinaSU", "KernelSU-Next", "KernelSU", "SukiSU-Ultra", "BakaSU", "KowSU"]
+              roots = ["FinaSU", "KernelSU-Next", "KernelSU", "SukiSU-Nova", "BakaSU", "KowSU"]
           else:
               roots = [req_root]
 
@@ -626,7 +626,7 @@ jobs:
             FinaSU)        ROOT_REPO="https://github.com/LyraVoid/FinaSU.git";            ROOT_DIR="FinaSU" ;;
             BakaSU)        ROOT_REPO="https://github.com/Baka-SU/BakaSU.git";             ROOT_DIR="BakaSU" ;;
             KernelSU)      ROOT_REPO="https://github.com/tiann/KernelSU.git";             ROOT_DIR="KernelSU";      ROOT_BRANCH="main" ;;
-            SukiSU-Ultra)  ROOT_REPO="https://github.com/SukiSU-Ultra/SukiSU-Ultra.git";  ROOT_DIR="SukiSU-Ultra";  ROOT_BRANCH="main" ;;
+            SukiSU-Nova)  ROOT_REPO="https://github.com/SukiSU-Nova/SukiSU-Nova.git";  ROOT_DIR="SukiSU-Nova";  ROOT_BRANCH="builtin-new" ;;
             KowSU)         ROOT_REPO="https://github.com/KOWX712/KernelSU.git";           ROOT_DIR="KowSU";         ROOT_BRANCH="master" ;;
             KernelSU-Next)
               ROOT_REPO="https://github.com/pershoot/KernelSU-Next.git";  ROOT_DIR="KernelSU-Next"; ROOT_BRANCH="dev-susfs" ;;
@@ -2134,7 +2134,7 @@ jobs:
             FinaSU)        MGR_REPO="LyraVoid/FinaSU" ;;
             KernelSU-Next) MGR_REPO="KernelSU-Next/KernelSU-Next" ;;
             KernelSU)      MGR_REPO="tiann/KernelSU" ;;
-            SukiSU-Ultra)  MGR_REPO="SukiSU-Ultra/SukiSU-Ultra" ;;
+            SukiSU-Nova)  MGR_REPO="SukiSU-Nova/SukiSU-Nova" ;;
             BakaSU)        MGR_REPO="Baka-SU/BakaSU" ;;
             KowSU)         MGR_REPO="KOWX712/KernelSU" ;;
             *)             MGR_REPO="" ;;

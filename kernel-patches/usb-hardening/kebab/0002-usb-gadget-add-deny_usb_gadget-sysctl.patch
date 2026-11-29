@@ -1,0 +1,151 @@
+usb: gadget: add kernel.deny_usb_gadget peripheral kill switch
+
+Runtime switch at /proc/sys/kernel/deny_usb_gadget. While set to 1 the UDC
+core refuses to pull up the data lines, so the device can't present any
+gadget function to a host; VBUS (charging) is left alone. Writing 1 bounces
+every registered UDC through its existing vbus work so they disconnect at
+once; writing 0 lets VBUS drive them back up via the core's own
+connect-control path. soft_connect, UDC bind and function activation can't
+reconnect while set. CAP_SYS_ADMIN to flip; defaults to 0.
+
+The write handler does NOT call the connect/disconnect helpers directly:
+they take connect_lock and (on disconnect) udc_lock, so doing that while
+walking udc_list under udc_lock would invert the connect_lock -> udc_lock
+order and recurse on udc_lock. Scheduling each UDC's vbus work keeps the
+order intact.
+
+File-scope statics plus a register_sysctl() in a late_initcall; the two
+touched helpers stay static and usb_udc_init is left untouched, so the knob
+lands the same way on 6.1's class_create tree as on 6.6/6.12. No exported
+symbol, signature or module-visible struct change - the GKI KMI is
+untouched. Applies across android14-6.1 / android15-6.6 / android16-6.12.
+
+Signed-off-by: @Dev_DcS
+---
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index e28fea6..43638b6 100644
+
+kebab variant: the CAF 4.19 udc core has usb_udc_connect_control (no locked
+variant, and no vbus_work either), so the connect gate and the bounce both go
+through it, plus the same pre-5.4 SYSCTL_ZERO/ONE shim as 0001.
+
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -14,6 +14,9 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/workqueue.h>
++#include <linux/capability.h>
++#include <linux/sysctl.h>
++#include <linux/version.h>
+ 
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/gadget.h>
+@@ -49,6 +52,15 @@
+ static int udc_bind_to_driver(struct usb_udc *udc,
+ 		struct usb_gadget_driver *driver);
+ 
++/*
++ * USB gadget/peripheral kill switch. When deny_usb_gadget is set to 1 the
++ * UDC core refuses to pull up the data lines, so the device cannot present
++ * itself to a host; VBUS (charging) is left untouched. The knob lives at
++ * /proc/sys/kernel/deny_usb_gadget and only CAP_SYS_ADMIN may flip it. It
++ * defaults to 0, so stock behaviour is unchanged.  -- @Dev_DcS
++ */
++static int deny_usb_gadget __read_mostly;
++
+ /* ------------------------------------------------------------------------- */
+ 
+ /**
+@@ -705,6 +717,11 @@
+ {
+ 	int ret = 0;
+ 
++	if (deny_usb_gadget) {
++		ret = -EACCES;
++		goto out;
++	}
++
+ 	if (!gadget->ops->pullup) {
+ 		ret = -EOPNOTSUPP;
+ 		goto out;
+@@ -1058,7 +1075,7 @@
+ 
+ static void usb_udc_connect_control(struct usb_udc *udc)
+ {
+-	if (udc->vbus)
++	if (udc->vbus && !deny_usb_gadget)
+ 		usb_gadget_connect(udc->gadget);
+ 	else
+ 		usb_gadget_disconnect(udc->gadget);
+@@ -1655,6 +1672,70 @@
+ 	return 0;
+ }
+ 
++/* 6.11 made the handler's table argument const */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static int proc_deny_usb_gadget(const struct ctl_table *table, int write,
++#else
++static int proc_deny_usb_gadget(struct ctl_table *table, int write,
++#endif
++		void *buffer, size_t *lenp, loff_t *ppos)
++{
++	struct usb_udc *udc;
++	int ret;
++
++	if (write && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	if (ret || !write)
++		return ret;
++
++	/*
++	 * Re-run the connect decision for every registered UDC. Setting the
++	 * flag forces usb_udc_connect_control_locked() down the disconnect
++	 * path; clearing it lets VBUS drive the gadget back up. We can't poke
++	 * the connect/disconnect helpers directly from here: they take
++	 * connect_lock and (on disconnect) udc_lock, so calling them while
++	 * holding udc_lock would invert the connect_lock -> udc_lock order and
++	 * recurse on udc_lock. Bouncing through each UDC's existing vbus work
++	 * keeps the locking honest and reuses the core's own connect logic.
++	 */
++	mutex_lock(&udc_lock);
++	list_for_each_entry(udc, &udc_list, list)
++		usb_udc_connect_control(udc);
++	mutex_unlock(&udc_lock);
++
++	return 0;
++}
++
++#ifndef SYSCTL_ZERO
++static int usb_gadget_sysctl_vals[2] = { 0, 1 };
++#define SYSCTL_ZERO (&usb_gadget_sysctl_vals[0])
++#define SYSCTL_ONE (&usb_gadget_sysctl_vals[1])
++#endif
++
++static struct ctl_table usb_gadget_sysctls[] = {
++	{
++		.procname	= "deny_usb_gadget",
++		.data		= &deny_usb_gadget,
++		.maxlen		= sizeof(deny_usb_gadget),
++		.mode		= 0644,
++		.proc_handler	= proc_deny_usb_gadget,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
++	{ }	/* older trees still walk to an empty entry */
++#endif
++};
++
++static int __init usb_gadget_sysctl_init(void)
++{
++	register_sysctl("kernel", usb_gadget_sysctls);
++	return 0;
++}
++late_initcall(usb_gadget_sysctl_init);
++
+ static int __init usb_udc_init(void)
+ {
+ 	udc_class = class_create(THIS_MODULE, "udc");

@@ -1,0 +1,109 @@
+usb: core: add kernel.deny_new_usb host-insertion gate
+
+Runtime switch at /proc/sys/kernel/deny_new_usb. While set to 1 the hub
+driver stops enumerating USB devices that newly appear on a port; devices
+already attached keep working. Flipping it needs CAP_SYS_ADMIN and it
+defaults to 0, so a kernel without a userspace controller behaves like
+stock. Driven by the DaddyUSB root module.
+
+A file-scope int plus a register_sysctl() at hub init - no exported symbol,
+signature or module-visible struct change, so the GKI KMI is untouched and
+stock vendor modules still load. usbcore is built into vmlinux, so the knob
+registers once at boot and is never torn down. Applies across
+android14-6.1 / android15-6.6 / android16-6.12.
+
+Inspired by GrapheneOS' deny_new_usb (GPL-2.0).
+
+Signed-off-by: @Dev_DcS
+---
+diff --git a/drivers/usb/core/hub.c b/drivers/usb/core/hub.c
+index 090b3a7..d6081b1 100644
+
+kebab variant: adds a pre-5.4 SYSCTL_ZERO/ONE shim (those arrived with
+kernel 5.4; this 4.19 tree has neither, so we carry local ints).
+
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -36,6 +36,56 @@
+ #include "hub.h"
+ #include "otg_whitelist.h"
+ 
++#include <linux/capability.h>
++#include <linux/sysctl.h>
++#include <linux/version.h>
++
++/*
++ * USB host-side insertion gate. When deny_new_usb is set to 1 the hub
++ * driver stops enumerating any device that shows up on a port from that
++ * point on; devices that are already attached keep working. The knob
++ * lives at /proc/sys/kernel/deny_new_usb and only CAP_SYS_ADMIN may flip
++ * it. It defaults to 0, so an untouched system behaves exactly as before.
++ * Inspired by GrapheneOS' deny_new_usb (GPL-2.0).
++ *   -- @Dev_DcS
++ */
++static int deny_new_usb __read_mostly;
++
++/* 6.11 made the handler's table argument const */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static int proc_deny_new_usb(const struct ctl_table *table, int write,
++#else
++static int proc_deny_new_usb(struct ctl_table *table, int write,
++#endif
++		void *buffer, size_t *lenp, loff_t *ppos)
++{
++	if (write && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	return proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++}
++
++#ifndef SYSCTL_ZERO
++static int usb_core_sysctl_vals[2] = { 0, 1 };
++#define SYSCTL_ZERO (&usb_core_sysctl_vals[0])
++#define SYSCTL_ONE (&usb_core_sysctl_vals[1])
++#endif
++
++static struct ctl_table usb_core_sysctls[] = {
++	{
++		.procname	= "deny_new_usb",
++		.data		= &deny_new_usb,
++		.maxlen		= sizeof(deny_new_usb),
++		.mode		= 0644,
++		.proc_handler	= proc_deny_new_usb,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
++	{ }	/* older trees still walk to an empty entry */
++#endif
++};
++
+ #define USB_VENDOR_GENESYS_LOGIC		0x05e3
+ #define USB_VENDOR_SMSC				0x0424
+ #define USB_PRODUCT_USB5534B			0x5534
+@@ -5128,6 +5178,13 @@
+ 			goto done;
+ 		return;
+ 	}
++
++	if (deny_new_usb) {
++		dev_err(&port_dev->dev, "denied insert of USB device on port %d\n",
++			port1);
++		return;
++	}
++
+ 	if (hub_is_superspeed(hub->hdev))
+ 		unit_load = 150;
+ 	else
+@@ -5680,8 +5737,10 @@
+ 	 * over to the companion full-speed controller.
+ 	 */
+ 	hub_wq = alloc_workqueue("usb_hub_wq", WQ_FREEZABLE, 0);
+-	if (hub_wq)
++	if (hub_wq) {
++		register_sysctl("kernel", usb_core_sysctls);
+ 		return 0;
++	}
+ 
+ 	/* Fall through if kernel_thread failed */
+ 	usb_deregister(&hub_driver);
