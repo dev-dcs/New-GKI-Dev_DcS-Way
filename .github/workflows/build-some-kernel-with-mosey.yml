@@ -891,6 +891,11 @@ jobs:
             printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
 
+      - name: Apply Partition Guards & Kernel Hardening (BBG, nv_guard, USB, TracerPid)
+        shell: bash
+        run: |
+          cd kernel_workspace/common
+
           # 2. Baseband Guard (BBG) - always on
           if true; then
             echo "[+] Integrating Baseband Guard (BBG)..."
@@ -1059,6 +1064,13 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Apply NTSync, Networking, DroidSpaces & Performance Patches
+        shell: bash
+        run: |
+          cd kernel_workspace/common
+          PATCH_DIR="$GITHUB_WORKSPACE/kernel_workspace/wild_patches"
+          KVER_SHORT="${{ matrix.kver }}"
 
           # 3. NTSync. drivers/misc/ntsync.c ships only on 6.12; every other
           # family needs ntsync_base.patch to ADD it, plus a per-family compat
