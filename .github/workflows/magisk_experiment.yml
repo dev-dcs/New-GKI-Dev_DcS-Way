@@ -2,10 +2,10 @@ name: Build Magisk Family [EXPERIMENT forks] for Pixel 8-11 (init_boot.img patch
 
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.android_gen }}-${{ inputs.magisk_fork }}
   cancel-in-progress: false
 
 on:
@@ -73,9 +73,10 @@ jobs:
   patch-init-boot:
     name: "Patch init_boot (${{ inputs.magisk_fork }} | ${{ inputs.android_gen }} | ${{ inputs.device_codename }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install host tooling
         shell: bash
@@ -86,6 +87,10 @@ jobs:
       - name: Resolve stock init_boot.img
         id: resolve-boot
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOT_IMAGE_URL: ${{ inputs.boot_image_url }}
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
         run: |
           set -euo pipefail
           GEN="${{ inputs.android_gen }}"
@@ -102,14 +107,15 @@ jobs:
           if [ -n "$VENDORED" ]; then
             cp -f "$VENDORED" "$OUT/init_boot.img"
             echo "[+] Using vendored init_boot: $VENDORED"
-          elif [ -n "${{ inputs.boot_image_url }}" ]; then
-            echo "[+] No vendored image; pulling ${{ inputs.boot_image_url }}"
-            curl -LSs "${{ inputs.boot_image_url }}" -o "$OUT/src.zip"
+          elif [ -n "$BOOT_IMAGE_URL" ]; then
+            echo "[+] No vendored image; pulling $BOOT_IMAGE_URL"
+            curl -fLSs --retry 3 "$BOOT_IMAGE_URL" -o "$OUT/src.zip"
             cd "$OUT"
             if unzip -l src.zip | grep -q 'payload\.bin'; then
               echo "[+] OTA payload detected - extracting init_boot with payload-dumper-go"
-              PDG="https://github.com/ssut/payload-dumper-go/releases/latest/download/payload-dumper-go_$(uname -s)_$(uname -m).tar.gz"
-              curl -LSs "$PDG" -o pdg.tgz && tar xzf pdg.tgz || true
+              gh release download --repo ssut/payload-dumper-go --pattern '*_linux_amd64.tar.gz' --output pdg.tgz
+              tar xzf pdg.tgz
+              [ -x ./payload-dumper-go ] || { echo "::error::payload-dumper-go did not unpack from its linux_amd64 release"; exit 1; }
               unzip -o src.zip payload.bin >/dev/null
               ./payload-dumper-go -p init_boot -o . payload.bin
             else
@@ -122,7 +128,7 @@ jobs:
             FETCH="Construction_Site/Orange_Cone/fetch_init_boot.sh"
             if [ -f "$FETCH" ]; then
               echo "[+] No vendored image or URL; auto-fetching stock init_boot from Google"
-              bash "$FETCH" "${{ inputs.device_codename }}" "$GEN" "$OUT"
+              bash "$FETCH" "$DEVICE_CODENAME" "$GEN" "$OUT"
               [ -f "$OUT/init_boot.img" ] || { echo "::error::auto-fetch produced no init_boot.img - vendor one under Construction_Site/Orange_Cone/$GEN/ or set boot_image_url"; exit 1; }
             else
               echo "::error::No init_boot.img found. Vendor one under Construction_Site/Orange_Cone/$GEN/, set boot_image_url, or add Construction_Site/Orange_Cone/fetch_init_boot.sh."
@@ -152,7 +158,8 @@ jobs:
             || gh release download --repo "$REPO" --pattern '*.zip' --dir . 2>/dev/null \
             || echo "::warning::no release asset auto-fetched from $REPO - vendor the APK under magisk_apk_dl/ if the next step can't find one"
 
-          APK="$(ls -S *.apk *.zip 2>/dev/null | head -n1 || true)"
+          APK="$(ls -S *.apk *.zip 2>/dev/null | grep -viE 'debug|stub' | head -n1 || true)"
+          [ -n "$APK" ] || APK="$(ls -S *.apk *.zip 2>/dev/null | head -n1 || true)"
           [ -n "$APK" ] || { echo "::error::no $REPO APK/zip available to patch with"; exit 1; }
           echo "[+] Using $APK"
           echo "apk_path=$GITHUB_WORKSPACE/magisk_apk_dl/$APK" >> "$GITHUB_OUTPUT"
@@ -160,6 +167,9 @@ jobs:
       - name: Patch init_boot.img (headless magiskboot)
         id: patch
         shell: bash
+        env:
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
+          PREINIT_DEVICE: ${{ inputs.preinit_device }}
         run: |
           set -euo pipefail
           WORK="$GITHUB_WORKSPACE/patch"; rm -rf "$WORK"; mkdir -p "$WORK/apk"
@@ -177,30 +187,38 @@ jobs:
           cp apk/assets/stub.apk ./stub.apk 2>/dev/null || true
           cp apk/assets/boot_patch.sh ./boot_patch.sh 2>/dev/null || true
           [ -f boot_patch.sh ] || { echo "::error::boot_patch.sh not in the APK assets - fork too old/new for headless patching"; exit 1; }
+          cp "$A64/libmagisk.so" ./magisk 2>/dev/null || cp "$A64/libmagisk64.so" ./magisk 2>/dev/null || true
+          cp "$A64/libinit-ld.so" ./init-ld 2>/dev/null || true
+          cp apk/assets/util_functions.sh ./util_functions.sh 2>/dev/null || true
+          [ -f util_functions.sh ] || { echo "::error::util_functions.sh not in the APK assets - boot_patch.sh sources it and cannot run without it"; exit 1; }
 
           cp "$GITHUB_WORKSPACE/boot_src/init_boot.img" ./init_boot.img
 
           PV="$([ '${{ inputs.patch_vbmeta_flag }}' = 'true' ] && echo true || echo false)"
-          echo "[+] Patching with KEEPVERITY=${{ inputs.keepverity }} KEEPFORCEENCRYPT=${{ inputs.keepforceencrypt }} PATCHVBMETAFLAG=$PV PREINITDEVICE='${{ inputs.preinit_device }}'"
+          echo "[+] Patching with KEEPVERITY=${{ inputs.keepverity }} KEEPFORCEENCRYPT=${{ inputs.keepforceencrypt }} PATCHVBMETAFLAG=$PV PREINITDEVICE='$PREINIT_DEVICE'"
           KEEPVERITY=${{ inputs.keepverity }} \
           KEEPFORCEENCRYPT=${{ inputs.keepforceencrypt }} \
           PATCHVBMETAFLAG=$PV \
-          PREINITDEVICE="${{ inputs.preinit_device }}" \
+          PREINITDEVICE="$PREINIT_DEVICE" \
+          OUTFD=1 \
             sh ./boot_patch.sh init_boot.img
 
           [ -f new-boot.img ] || { echo "::error::boot_patch.sh produced no new-boot.img"; exit 1; }
-          OUTNAME="${{ inputs.device_codename }}-${{ inputs.android_gen }}-${{ inputs.magisk_fork }}-init_boot-patched.img"
+          CODENAME="$(printf '%s' "$DEVICE_CODENAME" | tr -cd 'A-Za-z0-9._-')"
+          OUTNAME="${CODENAME:-device}-${{ inputs.android_gen }}-${{ inputs.magisk_fork }}-init_boot-patched.img"
           cp -f new-boot.img "$GITHUB_WORKSPACE/$OUTNAME"
           echo "out_name=$OUTNAME" >> "$GITHUB_OUTPUT"
           echo "[+] Patched image: $OUTNAME ($(stat -c%s "$GITHUB_WORKSPACE/$OUTNAME") bytes)"
 
       - name: Write flash note
         shell: bash
+        env:
+          DEVICE_CODENAME: ${{ inputs.device_codename }}
         run: |
           cat > "$GITHUB_WORKSPACE/FLASH-README.txt" << EOF
           ${{ steps.patch.outputs.out_name }}
           Fork: ${{ inputs.magisk_fork }} (${{ steps.fetch-magisk.outputs.fork_repo }})
-          Device: ${{ inputs.device_codename }} (${{ inputs.android_gen }})
+          Device: ${DEVICE_CODENAME} (${{ inputs.android_gen }})
 
           Flash (bootloader unlocked):
             fastboot flash init_boot ${{ steps.patch.outputs.out_name }}
@@ -230,14 +248,14 @@ jobs:
 
       - name: Upload KPM bundle
         if: ${{ inputs.bundle_kpm }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ inputs.device_codename }}-${{ inputs.magisk_fork }}-KPM"
           path: kpm_out/*
           if-no-files-found: ignore
 
       - name: Upload patched init_boot
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ inputs.device_codename }}-${{ inputs.android_gen }}-${{ inputs.magisk_fork }}-init_boot"
           path: |
@@ -245,7 +263,7 @@ jobs:
             FLASH-README.txt
 
       - name: Upload matching manager APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ inputs.device_codename }}-${{ inputs.magisk_fork }}-Manager"
           path: ${{ steps.fetch-magisk.outputs.apk_path }}

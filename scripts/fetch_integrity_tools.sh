@@ -25,7 +25,8 @@ HMA-OSS|XiaoTong6666/HMA-OSS|*.zip *.apk
 printf 'Integrity Tools bundle - newest build of each, pulled %s UTC\n'  "$(date -u '+%Y-%m-%d %H:%M')" >> "$MAN"
 printf '%s\n' "----------------------------------------------------------------" >> "$MAN"
 
-echo "$TOOLS" | while IFS='|' read -r name repo globs; do
+fetched=0
+while IFS='|' read -r name repo globs; do
   [ -n "${name// /}" ] || continue
   echo "::group::$name ($repo)"
   dir="$OUT/$name"; mkdir -p "$dir"
@@ -54,9 +55,10 @@ echo "$TOOLS" | while IFS='|' read -r name repo globs; do
       [ -f "$f" ] || continue
       echo "$name  $repo  $tag  $(basename "$f")  sha256:$(sha256sum "$f" | cut -d' ' -f1)" >> "$MAN"
     done
+    fetched=$((fetched + 1))
   fi
   echo "::endgroup::"
-done
+done <<< "$TOOLS"
 
 # in-repo Keybox Autopilot (my module) - zip it as a flashable module
 KB="$REPO_ROOT/integrity/keybox-autopilot"
@@ -68,3 +70,8 @@ fi
 cp -f "$REPO_ROOT/integrity/INSTALL_ORDER.md" "$OUT/INSTALL_ORDER.md" 2>/dev/null || true
 
 echo "----- MANIFEST -----"; cat "$MAN"
+
+if [ "$fetched" -eq 0 ]; then
+  echo "::error::none of the integrity tools could be fetched - the bundle would be empty"
+  exit 1
+fi

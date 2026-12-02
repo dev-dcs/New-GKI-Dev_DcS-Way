@@ -3,10 +3,11 @@ config NV_WRITE_GUARD
 	depends on SECURITY
 	default n
 	help
-	  A tiny LSM that denies write-open, unlink and rename of the modem's
-	  irreplaceable NV blob (default basename: nv_protected.bin on the
-	  efs / vendor partition), so a bad or torn write can't corrupt the RF
-	  calibration / IMEI data and leave the radio dead.
+	  A tiny LSM that denies write-open, truncate, hard-link, unlink and
+	  rename of the modem's irreplaceable NV blob (default basename:
+	  nv_protected.bin on the efs / vendor partition), so a bad or torn
+	  write can't corrupt the RF calibration / IMEI data and leave the
+	  radio dead.
 
 	  The working-state blob (nv_normal.bin) is deliberately left writable
 	  so the modem can still regenerate it after a wipe. Default-off; even

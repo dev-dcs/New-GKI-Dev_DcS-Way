@@ -45,23 +45,34 @@ fi
 echo "[fetch] $codename ($gen): $kind -> $url"
 
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-curl -fL -H "$ck" -A "$ua" "$url" -o "$tmp/img.zip"
+curl -fL --retry 3 -H "$ck" -A "$ua" "$url" -o "$tmp/img.zip"
 cd "$tmp"
 
 if [ "$kind" = ota ]; then
   unzip -oq img.zip payload.bin
   if command -v payload-dumper-go >/dev/null 2>&1; then PD=payload-dumper-go
   else
-    pdurl="https://github.com/ssut/payload-dumper-go/releases/latest/download/payload-dumper-go_$(uname -s)_$(uname -m).tar.gz"
-    curl -fsSL "$pdurl" -o pd.tgz && tar xzf pd.tgz
+    os="$(uname -s | tr 'A-Z' 'a-z')"
+    case "$(uname -m)" in
+      x86_64|amd64)  arch=amd64 ;;
+      aarch64|arm64) arch=arm64 ;;
+      *)             arch="$(uname -m)" ;;
+    esac
+    auth=()
+    [ -n "${GH_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GH_TOKEN")
+    pdurl="$(curl -fsSL --retry 3 ${auth[@]+"${auth[@]}"} https://api.github.com/repos/ssut/payload-dumper-go/releases/latest \
+      | grep -o "https://[^\"]*_${os}_${arch}\.tar\.gz" | head -n1 || true)"
+    [ -n "$pdurl" ] || { echo "[fetch] ssut/payload-dumper-go has no ${os}/${arch} build in its latest release" >&2; exit 4; }
+    curl -fsSL --retry 3 "$pdurl" -o pd.tgz
+    tar xzf pd.tgz
     PD=./payload-dumper-go
   fi
   "$PD" -p init_boot -o . payload.bin
 else
-  inner="$(unzip -Z1 img.zip | grep -E 'image-.*\.zip' | head -n1)"
+  inner="$(unzip -Z1 img.zip | grep -E 'image-.*\.zip' | head -n1 || true)"
   [ -n "$inner" ] && unzip -oq img.zip "$inner" && unzip -oq "$inner" init_boot.img
 fi
 
 [ -f init_boot.img ] || { echo "[fetch] could not extract init_boot.img from $url" >&2; exit 3; }
 cp -f init_boot.img "$out/init_boot.img"
-echo "[fetch] wrote $out/init_boot.img ($(stat -c%s "$out/init_boot.img") bytes)"
+echo "[fetch] wrote $out/init_boot.img ($(wc -c < "$out/init_boot.img" | tr -d ' ') bytes)"

@@ -18,6 +18,16 @@ function exec(cmd) {
 const call = (action, ...args) =>
   exec([`sh`, BIN, action, ...args.map(a => `'${String(a).replace(/'/g, "'\\''")}'`)].join(' '));
 
+async function run(action, ...args) {
+  const out = (await call(action, ...args)).trim();
+  if (out.startsWith('ERR')) throw new Error(out.slice(3).trim() || 'failed');
+  return out;
+}
+
+function fail(e) {
+  toast(e.message === 'no-bridge' ? 'Open from your root manager' : 'error: ' + e.message);
+}
+
 function toast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.classList.add('show');
@@ -29,10 +39,12 @@ function renderTargets(csv) {
   ul.innerHTML = '';
   (csv ? csv.split(',') : []).filter(Boolean).forEach(pkg => {
     const li = document.createElement('li');
-    li.innerHTML = `<span>${pkg}</span>`;
+    const label = document.createElement('span');
+    label.textContent = pkg;
+    li.appendChild(label);
     const del = document.createElement('button');
     del.textContent = '✕'; del.className = 'del';
-    del.onclick = async () => { await call('deltarget', pkg); toast('removed'); refresh(); };
+    del.onclick = () => run('deltarget', pkg).then(() => { toast('removed'); refresh(); }).catch(fail);
     li.appendChild(del); ul.appendChild(li);
   });
   if (!ul.children.length) ul.innerHTML = '<li class="empty">no custom apps yet</li>';
@@ -52,25 +64,37 @@ async function refresh() {
     renderTargets(s.targets || '');
     document.getElementById('log').textContent = (await call('log')).trim() || '(empty)';
   } catch (e) {
-    toast(e.message === 'no-bridge' ? 'Open from your root manager' : 'error: ' + e.message);
+    fail(e);
   }
 }
 
 document.getElementById('btn-sync').onclick = async () => {
-  toast('syncing...'); await call('sync'); toast('done'); refresh();
+  try {
+    toast('syncing...'); await run('sync'); toast('done'); refresh();
+  } catch (e) {
+    fail(e);
+  }
 };
 document.getElementById('btn-save').onclick = async () => {
-  await call('set', 'SOURCE_URL', document.getElementById('in-source').value.trim());
-  await call('set', 'REFRESH_HOURS', document.getElementById('in-refresh').value.trim() || '0');
-  await call('set', 'APPLY_RECOMMENDED', document.getElementById('in-recommended').checked ? '1' : '0');
-  toast('saved'); refresh();
+  try {
+    await run('set', 'SOURCE_URL', document.getElementById('in-source').value.trim());
+    await run('set', 'REFRESH_HOURS', document.getElementById('in-refresh').value.trim() || '0');
+    await run('set', 'APPLY_RECOMMENDED', document.getElementById('in-recommended').checked ? '1' : '0');
+    toast('saved'); refresh();
+  } catch (e) {
+    fail(e);
+  }
 };
 document.getElementById('btn-add').onclick = async () => {
   const pkg = document.getElementById('in-pkg').value.trim();
   if (!pkg) return;
-  await call('addtarget', pkg);
-  document.getElementById('in-pkg').value = '';
-  toast('added'); refresh();
+  try {
+    await run('addtarget', pkg);
+    document.getElementById('in-pkg').value = '';
+    toast('added'); refresh();
+  } catch (e) {
+    fail(e);
+  }
 };
 
 refresh();

@@ -1,10 +1,10 @@
 name: Build APatch Family for Pixel 8-11 (stock GKI + KernelPatch flavor + SUSFS-KPM + Integrity)
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.kernel_build_version }}-${{ inputs.apatch_flavor }}
   cancel-in-progress: false
 
 on:
@@ -154,15 +154,20 @@ jobs:
   generate-matrix:
     name: "Resolve Kernel & Root Matrix"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Build Dynamic Matrix JSON
         id: set-matrix
         shell: bash
+        env:
+          REQ_LTS: ${{ inputs.gki_lts_version }}
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
           python3 - << 'EOF'
           import base64
@@ -175,9 +180,25 @@ jobs:
           import urllib.request
 
           req_family = "${{ inputs.kernel_build_version }}"
-          req_lts = "${{ inputs.gki_lts_version }}".strip()
+          req_lts = os.environ.get("REQ_LTS", "").strip()
           req_kmi = "auto"
           req_root = "NoRoot"
+
+          def refuse(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          kernel_name = os.environ.get("KERNEL_NAME", "")
+          if not re.fullmatch(r"[A-Za-z0-9._-]*", kernel_name):
+              refuse(f"kernel_name '{kernel_name}' may only hold letters, digits and ._-")
+          susfs_ref = os.environ.get("SUSFS_REF", "")
+          if not re.fullmatch(r"[A-Za-z0-9._/-]*", susfs_ref):
+              refuse(f"susfs_ref '{susfs_ref}' does not look like a commit, tag or branch name")
+          mosey_mac = os.environ.get("MOSEY_MAC")
+          if mosey_mac is not None:
+              first = int(mosey_mac[:2], 16) if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mosey_mac) else None
+              if first is None or first & 1 or not first & 2:
+                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d")
           if req_root == "All":
               roots = ["KernelSU-Next", "KernelSU", "BakaSU"]
           else:
@@ -213,8 +234,11 @@ jobs:
           def gitiles(repo, ref, path):
               return base64.b64decode(fetch(f"{GOOGLE}/{repo}/+/refs/heads/{ref}/{path}?format=TEXT")).decode("utf-8", "replace")
 
+          _branches = []
           def manifest_branches():
-              return list(json.loads(fetch(f"{GOOGLE}/kernel/manifest/+refs/heads?format=JSON").decode().split("\n", 1)[1]))
+              if not _branches:
+                  _branches.extend(json.loads(fetch(f"{GOOGLE}/kernel/manifest/+refs/heads?format=JSON").decode().split("\n", 1)[1]))
+              return list(_branches)
 
           _seen = {}
           def branch_info(manifest_branch):
@@ -256,13 +280,7 @@ jobs:
               the newest dated release branch that is.
               """
               name = fam["kernel_version"]
-              lts = branch_info(f"common-{name}-lts")
-              try:
-                  dated = sorted((b for b in manifest_branches()
-                                  if re.fullmatch(rf"common-{re.escape(name)}-\d{{4}}-\d{{2}}", b)), reverse=True)
-              except Exception as e:
-                  print(f"::warning::could not list Google's release branches ({e})")
-                  dated = []
+              lts, dated, want = wanted_gen(fam, kmi)
 
               def releases(gen):
                   seen_one = False
@@ -278,12 +296,6 @@ jobs:
                       if i["kmi"] == gen:
                           yield i
 
-              if kmi.isdigit():
-                  want = int(kmi)
-              else:
-                  want = next((i["kmi"] for i in map(branch_info, dated) if i and i["kmi"]), None)
-                  if want is None and lts:
-                      want = lts["kmi"]
               if want is None:
                   print(f"::error::{name}: could not read Google's branches to work out the KMI generation. "
                         f"Nothing built - run it again.")
@@ -319,7 +331,7 @@ jobs:
 
           req_all = req_lts.upper() == "ALL"
 
-          def wanted_gen(fam):
+          def wanted_gen(fam, kmi=None):
               """The -lts branch info, the family's dated release branches (newest
               first), and the KMI generation we build for (req_kmi, or the newest
               Google has)."""
@@ -331,8 +343,9 @@ jobs:
               except Exception as e:
                   print(f"::warning::could not list Google's release branches ({e})")
                   dated = []
-              if req_kmi.isdigit():
-                  gen = int(req_kmi)
+              kmi = req_kmi if kmi is None else kmi
+              if kmi.isdigit():
+                  gen = int(kmi)
               else:
                   gen = next((i["kmi"] for i in map(branch_info, dated) if i and i["kmi"]), None)
                   if gen is None and lts:
@@ -447,13 +460,16 @@ jobs:
       matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
     steps:
       - name: Checkout WildKernels Fork Repository (for finasu_compat / bakasu_compat / susfs scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Maximize Runner Disk Space
         shell: bash
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
+          for junk in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
+            sudo rm -rf "$junk" &
+          done
+          sudo docker image prune --all --force >/dev/null 2>&1 &
+          wait
           df -h
 
       - name: Install Build Dependencies
@@ -466,18 +482,18 @@ jobs:
             python3 python3-pip rsync unzip wget xz-utils zip zstd \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           mkdir -p ~/bin
-          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Restore Build Cache (${{ matrix.cache_type }})
         if: ${{ inputs.use_cache }}
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cache/bazel
             ~/.cache/ccache
-          key: folkpatch-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}
+          key: folkpatch-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             folkpatch-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-
             folkpatch-${{ matrix.kernel_version }}-
@@ -488,7 +504,15 @@ jobs:
         run: |
           mkdir -p kernel_workspace && cd kernel_workspace
           repo init -u https://android.googlesource.com/kernel/manifest -b "${{ matrix.manifest_branch }}" --depth=1
-          repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync
+          for attempt in 1 2 3; do
+            repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::repo sync failed three times in a row - googlesource is not having a good day"
+              exit 1
+            fi
+            echo "::warning::repo sync attempt $attempt failed, trying again in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
 
           cd common
           VERSION=$(grep -E '^VERSION = ' Makefile | awk '{print $3}')
@@ -645,6 +669,8 @@ jobs:
 
       - name: Apply SUSFS (${{ matrix.susfs_branch }}) & Regular WildKernels Feature Patches
         shell: bash
+        env:
+          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
           cd kernel_workspace
           PATCH_DIR="$GITHUB_WORKSPACE/kernel_workspace/wild_patches"
@@ -652,12 +678,82 @@ jobs:
           KVER_SHORT="${{ matrix.kver }}"
           SUBLEVEL="${{ steps.sync-kernel.outputs.resolved_sublevel }}"
 
+          pushd common >/dev/null
+          # 2c. Security patch level.
+          #   monthly    - whatever the base sync pulled (latest tagged GKI/LTS).
+          #                That already IS the Android monthly CVE set, merged
+          #                and tested together upstream. Nothing extra to do.
+          #   latest-cve - also fast-forward this series' post-release stable
+          #                CVE fixes on top (git am --3way). Anything that does
+          #                not apply cleanly is ABORTED and logged, never fuzzed
+          #                in. Bleeding edge; may apply nothing if the base tag
+          #                is not reachable in the synced tree. See README.
+          #   none       - build the base exactly as pinned.
+          case "${{ inputs.security_patches }}" in
+            latest-cve)
+              echo "[+] security_patches=latest-cve: topping up with post-release stable CVE fixes..."
+              git config user.email "ci@local" 2>/dev/null || true
+              git config user.name "ci" 2>/dev/null || true
+              KVER="$(make -s kernelversion 2>/dev/null || true)"
+              SERIES="$(echo "$KVER" | cut -d. -f1-2)"
+              OUTD="$GITHUB_WORKSPACE/cve-out"; mkdir -p "$OUTD"
+              OKF="$OUTD/cve-applied.txt"; SKF="$OUTD/cve-skipped.txt"; : > "$OKF"; : > "$SKF"
+              STABLE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
+              # The synced Android tree never carries upstream stable tags, so the
+              # base tag has to come from linux-stable too, or it's never found.
+              if git fetch --no-tags --depth=400 "$STABLE" "linux-${SERIES}.y:refs/cve_tip" "refs/tags/v${KVER}:refs/tags/v${KVER}" 2>/dev/null; then
+                # The base must sit inside the fetched history, otherwise rev-list
+                # walks past it into commits the tree already has. Deepen until it does.
+                for d in 800 1600 3200; do
+                  git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null && break
+                  git fetch --no-tags --deepen="$d" "$STABLE" "linux-${SERIES}.y:refs/cve_tip" 2>/dev/null || break
+                done
+                if git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null; then
+                  mapfile -t SHAS < <(git rev-list --reverse "v${KVER}..refs/cve_tip" 2>/dev/null)
+                  echo "[i] ${SERIES}: ${#SHAS[@]} post-${KVER} stable commits to try"
+                  for sha in "${SHAS[@]}"; do
+                    subj="$(git log -1 --format='%s' "$sha" 2>/dev/null || true)"
+                    if git format-patch -1 --stdout "$sha" 2>/dev/null | git am --3way >/dev/null 2>&1; then
+                      echo "$sha  $subj" >> "$OKF"
+                    else
+                      git am --abort >/dev/null 2>&1 || true
+                      echo "$sha  $subj" >> "$SKF"
+                    fi
+                  done
+                  echo "[+] latest-cve: applied $(wc -l < "$OKF" | tr -d ' '), skipped $(wc -l < "$SKF" | tr -d ' ') (lists in cve-out/)"
+                else
+                  echo "::warning::latest-cve: base tag v${KVER} not reachable in the synced tree; skipping CVE top-up (monthly base is unchanged)"
+                fi
+              else
+                echo "::warning::latest-cve: could not fetch the stable tree for ${SERIES}; skipping CVE top-up"
+              fi
+              ;;
+            none)
+              echo "[i] security_patches=none: building the base exactly as pinned"
+              ;;
+            *)
+              echo "[i] security_patches=monthly: latest tagged GKI/LTS base carries the Android monthly CVE set"
+              ;;
+          esac
+          popd >/dev/null
+
           # 1. SUSFS + Root Compat + Ptrace/Unicode Fixes
           if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-            if [ -n "${{ inputs.susfs_ref }}" ]; then
+            if [ -n "$SUSFS_REF" ]; then
               if [ -d "$SUSFS_DIR/.git" ]; then
-                git -C "$SUSFS_DIR" fetch --depth=1 origin "${{ inputs.susfs_ref }}" 2>/dev/null || git -C "$SUSFS_DIR" fetch --unshallow origin
-                git -C "$SUSFS_DIR" checkout -q FETCH_HEAD 2>/dev/null || git -C "$SUSFS_DIR" checkout -q "${{ inputs.susfs_ref }}" || { echo "::error::susfs_ref '${{ inputs.susfs_ref }}' not resolvable in susfs4ksu"; exit 1; }
+                if git -C "$SUSFS_DIR" fetch --depth=1 origin "$SUSFS_REF" 2>/dev/null; then
+                  SUSFS_WANT="FETCH_HEAD"
+                else
+                  git -C "$SUSFS_DIR" fetch --unshallow origin 2>/dev/null || git -C "$SUSFS_DIR" fetch origin
+                  SUSFS_WANT="$SUSFS_REF"
+                fi
+                SUSFS_COMMIT="$(git -C "$SUSFS_DIR" rev-parse -q --verify "${SUSFS_WANT}^{commit}" 2>/dev/null || true)"
+                if [ -z "$SUSFS_COMMIT" ]; then
+                  echo "::error::susfs_ref '$SUSFS_REF' not resolvable in susfs4ksu"
+                  exit 1
+                fi
+                git -C "$SUSFS_DIR" checkout -q "$SUSFS_COMMIT"
+                echo "[+] SUSFS pinned to $SUSFS_REF (${SUSFS_COMMIT:0:10})"
               else
                 echo "::warning::susfs_ref set but susfs4ksu is vendored (no .git) - ref ignored"
               fi
@@ -699,11 +795,11 @@ jobs:
             *)         U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch" ;;
           esac
           [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
-          if find . -name "*.rej" | grep -q .; then
+          LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
+          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
             echo "::warning::tolerated patches left rejects behind:"
-            find . -name "*.rej" | sed 's/^/  reject: /'
+            printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
-          find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
           # 2. Baseband Guard (BBG)
           if [ "${{ (inputs.security_guards == 'bbg' || inputs.security_guards == 'bbg+nv') && 'true' || 'false' }}" = "true" ]; then
@@ -719,7 +815,7 @@ jobs:
               git -C Baseband-guard init -q 2>/dev/null || true
               bash Baseband-guard/setup.sh || true
             else
-              curl -LSs https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash || true
+              curl -fLSs --retry 3 https://github.com/vc-teahouse/Baseband-guard/raw/028ff7fd509e2104596da7cc1ef8e6ce2a0c9082/setup.sh | bash || true
             fi
             find "$PATCH_DIR" -name "*bbg*.patch" -exec sh -c 'patch -p1 --forward --fuzz=3 < "$1" || true' _ {} \;
             # BBG's own Makefile bails ("BBG not enable in CONFIG_LSM") unless
@@ -777,62 +873,12 @@ jobs:
             fi
           fi
 
-          # 2c. Security patch level.
-          #   monthly    - whatever the base sync pulled (latest tagged GKI/LTS).
-          #                That already IS the Android monthly CVE set, merged
-          #                and tested together upstream. Nothing extra to do.
-          #   latest-cve - also fast-forward this series' post-release stable
-          #                CVE fixes on top (git am --3way). Anything that does
-          #                not apply cleanly is ABORTED and logged, never fuzzed
-          #                in. Bleeding edge; may apply nothing if the base tag
-          #                is not reachable in the synced tree. See README.
-          #   none       - build the base exactly as pinned.
-          case "${{ inputs.security_patches }}" in
-            latest-cve)
-              echo "[+] security_patches=latest-cve: topping up with post-release stable CVE fixes..."
-              git config user.email "ci@local" 2>/dev/null || true
-              git config user.name "ci" 2>/dev/null || true
-              KVER="$(make -s kernelversion 2>/dev/null || true)"
-              SERIES="$(echo "$KVER" | cut -d. -f1-2)"
-              OUTD="$GITHUB_WORKSPACE/cve-out"; mkdir -p "$OUTD"
-              OKF="$OUTD/cve-applied.txt"; SKF="$OUTD/cve-skipped.txt"; : > "$OKF"; : > "$SKF"
-              STABLE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-              # The synced Android tree never carries upstream stable tags, so the
-              # base tag has to come from linux-stable too, or it's never found.
-              if git fetch --no-tags --depth=400 "$STABLE" "linux-${SERIES}.y:refs/cve_tip" "refs/tags/v${KVER}:refs/tags/v${KVER}" 2>/dev/null; then
-                # The base must sit inside the fetched history, otherwise rev-list
-                # walks past it into commits the tree already has. Deepen until it does.
-                for d in 800 1600 3200; do
-                  git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null && break
-                  git fetch --no-tags --deepen="$d" "$STABLE" "linux-${SERIES}.y:refs/cve_tip" 2>/dev/null || break
-                done
-                if git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null; then
-                  mapfile -t SHAS < <(git rev-list --reverse "v${KVER}..refs/cve_tip" 2>/dev/null)
-                  echo "[i] ${SERIES}: ${#SHAS[@]} post-${KVER} stable commits to try"
-                  for sha in "${SHAS[@]}"; do
-                    subj="$(git log -1 --format='%s' "$sha" 2>/dev/null || true)"
-                    if git format-patch -1 --stdout "$sha" 2>/dev/null | git am --3way >/dev/null 2>&1; then
-                      echo "$sha  $subj" >> "$OKF"
-                    else
-                      git am --abort >/dev/null 2>&1 || true
-                      echo "$sha  $subj" >> "$SKF"
-                    fi
-                  done
-                  echo "[+] latest-cve: applied $(wc -l < "$OKF" | tr -d ' '), skipped $(wc -l < "$SKF" | tr -d ' ') (lists in cve-out/)"
-                else
-                  echo "::warning::latest-cve: base tag v${KVER} not reachable in the synced tree; skipping CVE top-up (monthly base is unchanged)"
-                fi
-              else
-                echo "::warning::latest-cve: could not fetch the stable tree for ${SERIES}; skipping CVE top-up"
-              fi
-              ;;
-            none)
-              echo "[i] security_patches=none: building the base exactly as pinned"
-              ;;
-            *)
-              echo "[i] security_patches=monthly: latest tagged GKI/LTS base carries the Android monthly CVE set"
-              ;;
-          esac
+          if [ -d security/baseband-guard ] || [ -f security/nv_guard/nv_guard.c ]; then
+            if ! sh "$GITHUB_WORKSPACE/kernel-patches/lsm-slots/add-lsm-slots.sh" .; then
+              echo "::error::could not reserve LSM slots for Baseband-guard / nv_guard"
+              exit 1
+            fi
+          fi
 
           # 3. NTSync. drivers/misc/ntsync.c ships only on 6.12; every other
           # family needs ntsync_base.patch to ADD it, plus a per-family compat
@@ -864,8 +910,36 @@ jobs:
 
           # 5. DroidSpaces-OSS
           if [ "${{ inputs.enable_droidspaces }}" = "true" ]; then
-            echo "[+] Applying DroidSpaces-OSS patches..."
-            find "$PATCH_DIR" -name "*droidspaces*.patch" -exec sh -c 'patch -p1 --forward --fuzz=3 < "$1" || true' _ {} \;
+            echo "[+] Applying DroidSpaces-OSS kernel patches..."
+            DSP="$PATCH_DIR/common/droidspaces"
+
+            apply_dsp_soft() {
+              f="$1"; label="$2"
+              if [ ! -f "$f" ]; then echo "::warning::DroidSpaces: $label patch not found ($f)"; return; fi
+              if patch -p1 -N -s --dry-run -i "$f" >/dev/null 2>&1; then
+                patch -p1 -N -s --no-backup-if-mismatch -i "$f"; echo "  [ok]   $label"
+              else
+                echo "::warning::DroidSpaces: $label did not apply on ${{ matrix.kernel_version }}; skipped"
+              fi
+            }
+            apply_dsp_soft "$DSP/0001-Return-ghost-task-if-task-is-null-and-is-requested-b.patch" "ghost-task pid.c guard"
+            apply_dsp_soft "$DSP/0001-Guard-USER_NS-for-non-root-users.patch" "USER_NS non-root guard"
+            apply_dsp_soft "$DSP/export_ipc_ns_for_rust_binder.patch" "export ipc_ns for rust binder (6.12 rust_binder.ko)"
+
+            case "$KVER_SHORT" in
+              6.12|6.13|6.14|6.15) KABI="$DSP/fix_sysvipc_kabi_a16-6.12.patch"; SLOTS="gendwarfksyms __kabi_ignored unions" ;;
+              *)                   KABI="$DSP/fix_sysvipc_kabi_6_7_8.patch";    SLOTS="ANDROID_KABI reserved slots 6/7/8" ;;
+            esac
+            echo "[+] SysV IPC: relocating sysvsem/sysvshm ($SLOTS) for ${KVER_SHORT}..."
+            if [ ! -f "$KABI" ]; then
+              echo "::error::DroidSpaces: SysV IPC kABI patch missing ($KABI)"; exit 1
+            fi
+            if ! patch -p1 -N --fuzz=3 --dry-run -i "$KABI" >/dev/null 2>&1; then
+              echo "::error::DroidSpaces: $(basename "$KABI") does not apply on ${{ matrix.kernel_version }} - refusing to enable CONFIG_SYSVIPC without the kABI relocation (would bootloop). Check the ANDROID_KABI reserved slots are still free in task_struct."
+              exit 1
+            fi
+            patch -p1 -N --fuzz=3 --no-backup-if-mismatch -i "$KABI"
+            echo "  [ok]   SysV IPC kABI relocation applied (task_struct CRC unchanged)"
           fi
 
           # 6. Performance tuning patches.
@@ -909,11 +983,11 @@ jobs:
             fi
           fi
 
-          if find . -name "*.rej" | grep -q .; then
+          LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
+          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
             echo "::warning::tolerated patches left rejects behind:"
-            find . -name "*.rej" | sed 's/^/  reject: /'
+            printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
-          find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
       - name: Configure Kernel (`gki_defconfig` & Kleaf Protected Exports for ${{ matrix.kernel_version }})
         shell: bash
@@ -1011,6 +1085,33 @@ jobs:
             set_kconfig CONFIG_CIFS y
           fi
 
+          if [ "${{ inputs.enable_droidspaces }}" = "true" ]; then
+            set_kconfig CONFIG_PID_NS y
+            set_kconfig CONFIG_UTS_NS y
+            set_kconfig CONFIG_NET_NS y
+            set_kconfig CONFIG_IPC_NS y
+            set_kconfig CONFIG_USER_NS y
+            set_kconfig CONFIG_SYSVIPC y
+            set_kconfig CONFIG_POSIX_MQUEUE y
+            set_kconfig CONFIG_DEVTMPFS y
+            set_kconfig CONFIG_OVERLAY_FS y
+            set_kconfig CONFIG_TMPFS_POSIX_ACL y
+            set_kconfig CONFIG_TMPFS_XATTR y
+            set_kconfig CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+            set_kconfig CONFIG_NETFILTER_XT_TARGET_REJECT y
+            set_kconfig CONFIG_NETFILTER_XT_TARGET_LOG y
+            set_kconfig CONFIG_NETFILTER_XT_MATCH_RECENT y
+            set_kconfig CONFIG_IP_SET y
+            set_kconfig CONFIG_IP_SET_HASH_IP y
+            set_kconfig CONFIG_IP_SET_HASH_NET y
+            set_kconfig CONFIG_NETFILTER_XT_SET y
+            set_kconfig CONFIG_MACVLAN y
+            set_kconfig CONFIG_NF_NAT y
+            set_kconfig CONFIG_IP6_NF_NAT y
+            set_kconfig CONFIG_IP6_NF_TARGET_MASQUERADE y
+            echo "[+] DroidSpaces: PID/UTS/NET/IPC/USER ns + SysV IPC + POSIX MQ + devtmpfs + overlay + netfilter/ipset + macvlan/IPv6-NAT (GKI-ABI-safe set)"
+          fi
+
           if [ "${{ inputs.enable_bpf }}" = "true" ]; then
             set_kconfig CONFIG_BPF_SYSCALL y
             set_kconfig CONFIG_BPF_JIT y
@@ -1075,7 +1176,11 @@ jobs:
             else
               BAZEL_TARGET="//common:kernel_aarch64_dist"
             fi
-            tools/bazel run --config=fast --verbose_failures "${BAZEL_TARGET}" -- --dist_dir="$GITHUB_WORKSPACE/kernel_workspace/out/dist"
+            BAZEL_CACHE=()
+            if [ "${{ inputs.use_cache }}" = "true" ]; then
+              BAZEL_CACHE=(--disk_cache="$HOME/.cache/bazel/disk")
+            fi
+            tools/bazel run --config=fast --verbose_failures "${BAZEL_CACHE[@]}" "${BAZEL_TARGET}" -- --dist_dir="$GITHUB_WORKSPACE/kernel_workspace/out/dist"
           else
             echo "[+] Building ${{ matrix.kernel_version }} with legacy build/build.sh + ccache..."
             export CCACHE_DIR="$HOME/.cache/ccache"
@@ -1090,6 +1195,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git AnyKernel3 || \
             git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          AK3_COMMIT="$(git -C AnyKernel3 rev-parse --short HEAD 2>/dev/null || echo unknown)"
           rm -rf AnyKernel3/.git
 
           if [ -f kernel_workspace/out/dist/Image ]; then
@@ -1121,6 +1227,10 @@ jobs:
             esac
           fi
 
+          BUILT_CFG="$(find "$GITHUB_WORKSPACE/kernel_workspace/bazel-bin/common" "$GITHUB_WORKSPACE/kernel_workspace/out" -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          cfg_state() {
+            if [ -n "$BUILT_CFG" ] && grep -q "^CONFIG_$1=[ym]" "$BUILT_CFG"; then echo "on"; else echo "off"; fi
+          }
           cat << EOF > BuildInfo.txt
           Kernel Family: ${{ matrix.kernel_version }}
           Resolved Kernel Version: ${KVER_FULL}
@@ -1130,23 +1240,24 @@ jobs:
           CI-prepatch (KPMs embedded): ${{ inputs.ci_prepatch }} (hide slot #2: ${{ inputs.hide_kpm }})
           Root Implementation: ${{ inputs.apatch_flavor }} (KernelPatch/APatch - kernel built stock; patch on-device with the manager app or use the CI-prepatched zip)
           NoMount / TMPFS ACL: ${{ inputs.enable_nomount }}
-          Partition guards (BBG/NV): ${{ inputs.security_guards }}
-          Networking Suite: ${{ (inputs.net_features == 'both' || inputs.net_features == 'networking') && 'true' || 'false' }}
-          Extended BPF/BTF: ${{ inputs.enable_bpf }}
-          NTSync (/dev/ntsync): ${{ (inputs.net_features == 'both' || inputs.net_features == 'ntsync') && 'true' || 'false' }}
-          DroidSpaces-OSS: ${{ inputs.enable_droidspaces }}
+          Partition guards (BBG/NV): asked for ${{ inputs.security_guards }}, built BBG $(cfg_state BBG) / NV $(cfg_state NV_WRITE_GUARD)
+          Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
+          Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
+          NTSync (/dev/ntsync): $(cfg_state NTSYNC)
+          DroidSpaces-OSS: $(cfg_state SYSVIPC)
           Module Check Bypass: ${{ inputs.allow_version_mismatch }}
+          AnyKernel3: ${AK3_COMMIT}
           EOF
 
       - name: Upload AnyKernel3 ZIP Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-FolkPatch-AnyKernel3"
           path: "*-AnyKernel3.zip"
           if-no-files-found: error
 
       - name: Upload BuildInfo
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-FolkPatch-BuildInfo"
           path: BuildInfo.txt
@@ -1169,6 +1280,11 @@ jobs:
             echo "[i] ${{ matrix.root_variant }}: no manager app to fetch"
             exit 0
           fi
+          if [ "$MGR_REPO" = "LyraVoid/FinaSU" ] && compgen -G "$RUNNER_TEMP/fmgr/*.apk" > /dev/null; then
+            cp "$RUNNER_TEMP"/fmgr/*.apk managers/
+            echo "[+] manager APK(s) reused from the signature step: $(ls managers | tr '\n' ' ')"
+            exit 0
+          fi
           echo "[+] Fetching manager APK from $MGR_REPO (latest release)..."
           if gh release download --repo "$MGR_REPO" --pattern '*.apk' --dir managers 2>/dev/null; then
             echo "[+] manager APK(s): $(ls managers 2>/dev/null | tr '\n' ' ')"
@@ -1178,7 +1294,7 @@ jobs:
 
       - name: Upload Root Manager APK
         if: hashFiles('managers/*.apk') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ inputs.apatch_flavor }}-Manager"
           path: managers/*.apk
@@ -1199,13 +1315,13 @@ jobs:
 
       - name: Upload NoMount module
         if: ${{ hashFiles('nomount_out/*') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ inputs.apatch_flavor }}-NoMount"
           path: nomount_out/*
 
       - name: Build Re-Kernel module (out-of-tree, experimental, @Dev_DcS)
-        if: ${{ inputs.enable_rekernel == 'true' }}
+        if: ${{ inputs.enable_rekernel }}
         shell: bash
         run: |
           set -uo pipefail
@@ -1252,52 +1368,35 @@ jobs:
           echo "[+] packaged $(basename "$ZIP")"
 
       - name: Upload Re-Kernel module
-        if: ${{ inputs.enable_rekernel == 'true' && hashFiles('Re-Kernel-*-DevDcS.zip') != '' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ inputs.enable_rekernel && hashFiles('Re-Kernel-*-DevDcS.zip') != '' }}
+        uses: actions/upload-artifact@v7
         with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-Re-Kernel"
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Re-Kernel"
           path: Re-Kernel-*-DevDcS.zip
 
-      - name: Fetch & bundle Integrity Tools (Integrity_Tools.zip)
-        if: ${{ inputs.integrity_bundle == 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          chmod +x scripts/fetch_integrity_tools.sh 2>/dev/null || true
-          if ! bash scripts/fetch_integrity_tools.sh "$GITHUB_WORKSPACE/Integrity_Tools" "$GITHUB_WORKSPACE"; then
-            echo "::warning::Integrity tools fetch failed (kernel zip unaffected)"; exit 0
-          fi
-          cd "$GITHUB_WORKSPACE"
-          rm -f Integrity_Tools.zip
-          zip -rqX Integrity_Tools.zip Integrity_Tools || true
-
-      - name: Upload Integrity_Tools.zip
-        if: ${{ inputs.integrity_bundle == 'true' && hashFiles('Integrity_Tools.zip') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: Integrity_Tools
-          path: Integrity_Tools.zip
-
       - name: Setup Zig (only when building the XEChide KPM)
-        if: ${{ inputs.ci_prepatch == 'true' && inputs.hide_kpm == 'xechide' }}
+        if: ${{ inputs.ci_prepatch && inputs.hide_kpm == 'xechide' }}
         uses: mlugg/setup-zig@v2
         with:
           version: 0.14.1
 
       - name: FolkPatch - CI-prepatch kernel + embed KPMs (NoMount / slot-#2 / selinux_maf) (@Dev_DcS)
-        if: ${{ inputs.ci_prepatch == 'true' }}
+        if: ${{ inputs.ci_prepatch }}
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APATCH_SUPERKEY: ${{ secrets.APATCH_SUPERKEY }}
         run: |
           set -uo pipefail
           cd kernel_workspace
-          IMG="AnyKernel3/Image"
+          IMG="$GITHUB_WORKSPACE/AnyKernel3/Image"
           if [ ! -f "$IMG" ]; then echo "::error::FolkPatch: no AnyKernel3/Image to prepatch - the stock build above did not produce one"; exit 1; fi
 
           # SuperKey: user-supplied only. Root-equivalent, so it gets masked and
           # stays out of every log line and artifact - the old "print it and
           # upload it" behaviour was a leak with extra steps.
-          SKEY="${{ inputs.superkey }}"
+          SKEY="${APATCH_SUPERKEY:-}"
+          [ -n "$SKEY" ] || SKEY="$(jq -r '.inputs.superkey // empty' "$GITHUB_EVENT_PATH")"
           if [ -z "$SKEY" ]; then
             echo "::error::ci_prepatch needs a SuperKey and blank is no longer rolled for you - a random key printed in CI logs on a public repo is a root-equivalent leak. Generate one yourself: openssl rand -hex 8"
             exit 1
@@ -1432,13 +1531,13 @@ jobs:
           # Patch the Image in place (KernelPatch payload + superkey + KPMs), then
           # repackage AnyKernel3 as a second, clearly-named zip.
           if "$KPTOOLS" -p -i "$IMG" -S "$SKEY" -k "$KPIMG" "${KPM_ARGS[@]}" -o "$RUNNER_TEMP/Image.kp"; then
-            cp "$RUNNER_TEMP/Image.kp" AnyKernel3/Image
+            cp "$RUNNER_TEMP/Image.kp" "$IMG"
             KVER_FULL="${{ steps.sync-kernel.outputs.resolved_kver }}"
             ZIP="$GITHUB_WORKSPACE/${KVER_FULL}-${{ matrix.kernel_version }}-FolkPatch-prepatched-AnyKernel3.zip"
-            ( cd AnyKernel3 && zip -r9 "$ZIP" . )
+            ( cd "$GITHUB_WORKSPACE/AnyKernel3" && zip -r9 "$ZIP" . )
             {
               echo "FolkPatch CI-prepatched kernel (@Dev_DcS)"
-              echo "KernelPatch: LyraVoid/KernelPatch (built in CI)"
+              echo "KernelPatch: ${KP_REPO#https://github.com/} (built in CI)"
               echo "SuperKey: the one you supplied (masked in logs, not written here either)"
               echo "Embedded KPMs: $(ls "$RUNNER_TEMP/kpms"/*.kpm 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')"
               echo "Also flash (folkpatch_companions/): $(ls "$GITHUB_WORKSPACE/folkpatch_companions" 2>/dev/null | tr '\n' ' ')"
@@ -1451,11 +1550,41 @@ jobs:
           fi
 
       - name: Upload FolkPatch-prepatched kernel
-        if: ${{ inputs.ci_prepatch == 'true' && hashFiles('*-FolkPatch-prepatched-AnyKernel3.zip') != '' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ inputs.ci_prepatch && hashFiles('*-FolkPatch-prepatched-AnyKernel3.zip') != '' }}
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-FolkPatch-prepatched"
           path: |
             *-FolkPatch-prepatched-AnyKernel3.zip
             FolkPatch-prepatched.txt
             folkpatch_companions/*
+
+  integrity-bundle:
+    name: "Integrity Tools bundle (once per run)"
+    if: ${{ inputs.integrity_bundle }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Fetch & bundle Integrity Tools (Integrity_Tools.zip)
+        if: ${{ inputs.integrity_bundle }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          chmod +x scripts/fetch_integrity_tools.sh 2>/dev/null || true
+          if ! bash scripts/fetch_integrity_tools.sh "$GITHUB_WORKSPACE/Integrity_Tools" "$GITHUB_WORKSPACE"; then
+            echo "::warning::Integrity tools fetch failed (kernel zip unaffected)"; exit 0
+          fi
+          cd "$GITHUB_WORKSPACE"
+          rm -f Integrity_Tools.zip
+          zip -rqX Integrity_Tools.zip Integrity_Tools || true
+
+      - name: Upload Integrity_Tools.zip
+        if: ${{ inputs.integrity_bundle && hashFiles('Integrity_Tools.zip') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: Integrity_Tools
+          path: Integrity_Tools.zip

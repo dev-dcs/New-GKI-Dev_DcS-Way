@@ -10,11 +10,11 @@ rc=0
 placed=0
 
 fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 3 --connect-timeout 20 "$1" -o "$2"
   else wget -q "$1" -O "$2"; fi
 }
 
-while read -r sha dest url rest; do
+while read -r sha dest url rest || [ -n "${sha:-}" ]; do
   case "${sha:-}" in ''|'#'*) continue ;; esac
   [ -n "${dest:-}" ] && [ -n "${url:-}" ] || { echo "[blobs] bad manifest line: $sha $dest $url" >&2; rc=1; continue; }
 

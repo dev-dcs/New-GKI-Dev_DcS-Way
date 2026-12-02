@@ -1,0 +1,148 @@
+name: "TEST - Unified supplements (manager, NoMount, Integrity Tools) (@Dev_DcS)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: "What to fetch: everything, only the integrity tools (+ Keybox Autopilot), or only the FinaSU manager + NoMount"
+        type: choice
+        options:
+          - everything
+          - integrity-only
+          - manager-and-nomount
+        default: everything
+      manager_tag:
+        description: "FinaSU manager release tag to fetch (blank = latest). Pin it to match an older kernel build."
+        type: string
+        default: ""
+      nomount_tag:
+        description: "NoMount release tag to fetch (blank = latest). Should match the NoMount driver in the kernel you're running."
+        type: string
+        default: ""
+      make_release:
+        description: "Also publish the result as a GitHub Release (tag: supplements-latest, or integrity-tools-latest for integrity-only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.bundle }}
+  cancel-in-progress: false
+
+jobs:
+  supplements:
+    name: "Fetch ${{ inputs.bundle }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUNDLE: ${{ inputs.bundle }}
+      MANAGER_TAG: ${{ inputs.manager_tag }}
+      NOMOUNT_TAG: ${{ inputs.nomount_tag }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Fetch FinaSU manager APK and NoMount module
+        if: ${{ inputs.bundle != 'integrity-only' }}
+        shell: bash
+        run: |
+          OUT="$GITHUB_WORKSPACE/Supplements"
+          rm -rf "$OUT"; mkdir -p "$OUT/Manager" "$OUT/NoMount"
+          printf 'Supplements - pulled %s UTC\n' "$(date -u '+%Y-%m-%d %H:%M')" > "$OUT/MANIFEST.txt"
+          echo "----------------------------------------------------------------" >> "$OUT/MANIFEST.txt"
+
+          fetch_release() {
+            local label="$1" repo="$2" tag="$3" pattern="$4" dir="$5"
+            if [ -z "$tag" ]; then
+              tag="$(gh release view --repo "$repo" --json tagName -q .tagName 2>/dev/null || true)"
+            fi
+            if [ -n "$tag" ] && gh release download "$tag" --repo "$repo" --pattern "$pattern" --dir "$dir" 2>/dev/null; then
+              for f in "$dir"/*; do
+                echo "$label   $repo  $tag  $(basename "$f")  sha256:$(sha256sum "$f" | cut -d' ' -f1)" >> "$OUT/MANIFEST.txt"
+              done
+              echo "[+] $label: $(ls "$dir" | tr '\n' ' ')"
+            else
+              echo "::warning::no $label asset for '${tag:-latest}' in $repo"
+              echo "$label   $repo  ${tag:-latest}  (not found)" >> "$OUT/MANIFEST.txt"
+            fi
+          }
+
+          fetch_release Manager LyraVoid/FinaSU "$MANAGER_TAG" '*.apk' "$OUT/Manager"
+          fetch_release NoMount maxsteeel/nomount "$NOMOUNT_TAG" '*.zip' "$OUT/NoMount"
+
+      - name: Fetch integrity tools bundle
+        if: ${{ inputs.bundle != 'manager-and-nomount' }}
+        shell: bash
+        run: |
+          OUT="$GITHUB_WORKSPACE/Supplements"
+          mkdir -p "$OUT"
+          if bash scripts/fetch_integrity_tools.sh "$OUT/Integrity_Tools" "$GITHUB_WORKSPACE"; then
+            echo "" >> "$OUT/MANIFEST.txt"
+            cat "$OUT/Integrity_Tools/MANIFEST.txt" >> "$OUT/MANIFEST.txt"
+          elif [ "$BUNDLE" = "integrity-only" ]; then
+            echo "::error::integrity tools fetch failed and nothing else was asked for"
+            exit 1
+          else
+            echo "::warning::integrity tools fetch failed - manager/NoMount still ship"
+          fi
+
+      - name: Zip it all
+        id: zip
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          if [ "$BUNDLE" = "integrity-only" ]; then
+            ZIP="Integrity_Tools.zip"
+            (cd Supplements && zip -rqX "../$ZIP" Integrity_Tools)
+            echo "release_tag=integrity-tools-latest" >> "$GITHUB_OUTPUT"
+            echo "release_title=Integrity Tools (latest)" >> "$GITHUB_OUTPUT"
+          else
+            ZIP="Supplements.zip"
+            zip -rqX "$ZIP" Supplements
+            echo "release_tag=supplements-latest" >> "$GITHUB_OUTPUT"
+            echo "release_title=Supplements (latest)" >> "$GITHUB_OUTPUT"
+          fi
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "built $ZIP ($(du -h "$ZIP" | cut -f1))"
+          echo "----- MANIFEST -----"; cat Supplements/MANIFEST.txt
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.bundle == 'integrity-only' && 'Integrity_Tools' || 'Supplements' }}
+          path: ${{ steps.zip.outputs.zip }}
+          if-no-files-found: error
+
+      - name: Upload Manager APK
+        if: ${{ hashFiles('Supplements/Manager/*.apk') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: FinaSU-Manager
+          path: Supplements/Manager/*.apk
+
+      - name: Upload NoMount module
+        if: ${{ hashFiles('Supplements/NoMount/*.zip') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: NoMount
+          path: Supplements/NoMount/*.zip
+
+      - name: Publish release (optional)
+        if: ${{ inputs.make_release }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.zip.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.zip.outputs.release_title }}
+          ZIP: ${{ steps.zip.outputs.zip }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          shopt -s nullglob
+          assets=("$ZIP" Supplements/Manager/*.apk Supplements/NoMount/*.zip)
+          gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$RELEASE_TITLE" \
+            --notes-file Supplements/MANIFEST.txt

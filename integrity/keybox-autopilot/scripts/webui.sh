@@ -5,7 +5,15 @@ DIR="$(dirname "$0")"
 . "$DIR/common.sh"
 ACTION="$1"; shift 2>/dev/null
 
-j() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+j() { printf '%s' "$1" | tr -d '\r\n\t' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+valid_target() {
+  case "$1" in
+    *[!A-Za-z0-9._!?]*|.*|*..*) return 1 ;;
+    *.*) return 0 ;;
+  esac
+  return 1
+}
 
 case "$ACTION" in
   state)
@@ -19,12 +27,27 @@ case "$ACTION" in
       "$(j "$src")" "$(j "$rec")" "$(j "$rh")" "$(j "$last")" "$kb" "$store" "$(j "$targets")"
     ;;
   set)
-    key="$1"; val="$2"
-    case "$key" in SOURCE_URL|APPLY_RECOMMENDED|REFRESH_HOURS|CHECK_REVOCATION) set_cfg "$key" "$val"; echo OK ;; *) echo "ERR bad key" ;; esac
+    key="$1"; val="$(printf '%s' "$2" | tr -d '\r\n"')"
+    case "$key" in
+      SOURCE_URL)
+        case "$val" in
+          ''|https://*) ;;
+          http://*) log "SOURCE_URL is plain http - the keybox will travel unencrypted" ;;
+          *) echo "ERR source must be an http(s) URL"; exit 0 ;;
+        esac
+        set_cfg "$key" "$val"; echo OK ;;
+      REFRESH_HOURS)
+        case "$val" in ''|*[!0-9]*) echo "ERR refresh must be a whole number of hours"; exit 0 ;; esac
+        set_cfg "$key" "$val"; echo OK ;;
+      APPLY_RECOMMENDED|CHECK_REVOCATION)
+        case "$val" in 0|1) set_cfg "$key" "$val"; echo OK ;; *) echo "ERR expected 0 or 1" ;; esac ;;
+      *) echo "ERR bad key" ;;
+    esac
     ;;
   addtarget)
     pkg="$1"
     [ -n "$pkg" ] || { echo "ERR empty"; exit 0; }
+    valid_target "$pkg" || { echo "ERR that is not a package name"; exit 0; }
     touch "$DATA/targets.custom"
     grep -qxF "$pkg" "$DATA/targets.custom" 2>/dev/null || echo "$pkg" >> "$DATA/targets.custom"
     echo OK

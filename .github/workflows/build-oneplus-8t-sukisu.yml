@@ -70,14 +70,45 @@ jobs:
   build:
     name: Build kebab kernel
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     env:
       ARCH: arm64
       KBUILD_BUILD_USER: "Dev_DcS"
       KBUILD_BUILD_HOST: "github-actions"
 
     steps:
+      - name: SUSFS on kebab - no working pairing today
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          echo "::error::susfs on kebab is a dead end right now, and this build stops here instead of shipping a fake one."
+          echo "::error::Nova's susfs dispatch expects the post-v1.5.5 ABI (SUSFS_MAGIC, path-based structs). The only susfs for 4.19 is kernel-4.19 v1.5.5 (frozen Feb 2025, ino-based ABI) - no Nova commit, old or new, ever paired with it."
+          echo "::error::what would fix it: porting susfs v2.4.0 (the gki line) to this CAF 4.19 tree. That is a real project, not a workflow toggle."
+          exit 1
+
+      - name: KPM on kebab - 5.10+ only
+        if: ${{ inputs.enable_kpm }}
+        shell: bash
+        run: |
+          echo "::error::KPM is 5.10+ only (kpm.c needs the 2-arg access_ok, 4.19 has the 3-arg one) - turn it off and rerun"
+          exit 1
+
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Restore proton-clang
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/proton-clang
+          key: proton-clang-master-v1
+
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ccache
+          key: kebab-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kebab-ccache-
 
       - name: Setup toolchain & dependencies
         shell: bash
@@ -85,17 +116,27 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
-            cpio kmod python3 rsync zip curl ca-certificates device-tree-compiler
+            cpio kmod python3 rsync zip curl ca-certificates device-tree-compiler ccache
           TC="$RUNNER_TEMP/proton-clang"
-          for i in 1 2 3; do
-            curl -L --retry 3 -o "$RUNNER_TEMP/tc.tar.gz" \
-              https://github.com/kdrag0n/proton-clang/archive/refs/heads/master.tar.gz && break
-            echo "::warning::toolchain download attempt $i failed, retrying"
-            sleep 10
-          done
-          mkdir -p "$TC"
-          tar -xzf "$RUNNER_TEMP/tc.tar.gz" -C "$TC" --strip-components=1 || { echo "::error::toolchain tarball would not unpack - proton-clang fetch is broken"; exit 1; }
+          if [ -x "$TC/bin/clang" ]; then
+            echo "[+] proton-clang came back from the cache"
+          else
+            for i in 1 2 3; do
+              curl -fL --retry 3 -o "$RUNNER_TEMP/tc.tar.gz" \
+                https://github.com/kdrag0n/proton-clang/archive/refs/heads/master.tar.gz && break
+              echo "::warning::toolchain download attempt $i failed, retrying"
+              sleep 10
+            done
+            mkdir -p "$TC"
+            tar -xzf "$RUNNER_TEMP/tc.tar.gz" -C "$TC" --strip-components=1 || { echo "::error::toolchain tarball would not unpack - proton-clang fetch is broken"; exit 1; }
+            rm -f "$RUNNER_TEMP/tc.tar.gz"
+          fi
           echo "TC_DIR=$TC" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ccbin" "$HOME/.cache/ccache"
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccbin/clang"
+          echo "CCBIN=$RUNNER_TEMP/ccbin" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
+          ccache -M 4G >/dev/null
           mkdir -p "$RUNNER_TEMP/hostbin"
           ln -sf /usr/bin/ld "$RUNNER_TEMP/hostbin/ld"
           echo "HOSTBIN=$RUNNER_TEMP/hostbin" >> "$GITHUB_ENV"
@@ -104,28 +145,46 @@ jobs:
       - name: Clone kernel source
         id: clone-kernel
         shell: bash
+        env:
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
         run: |
           for i in 1 2 3; do
-            git clone --depth=1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel_workspace && break
+            git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel_workspace && break
             echo "::warning::clone attempt $i failed, retrying"
             sleep 10
           done
-          [ -d kernel_workspace ] || { echo "::error::kernel repo ${{ inputs.kernel_repo }} branch ${{ inputs.kernel_branch }} would not clone"; exit 1; }
+          [ -d kernel_workspace ] || { echo "::error::kernel repo $KERNEL_REPO branch $KERNEL_BRANCH would not clone"; exit 1; }
           cd kernel_workspace
           KVER="$(awk '/^VERSION =/ {print $3}' Makefile).$(awk '/^PATCHLEVEL =/ {print $3}' Makefile).$(awk '/^SUBLEVEL =/ {print $3}' Makefile)"
           echo "kver=$KVER" >> "$GITHUB_OUTPUT"
-          echo "[*] kernel: $KVER (${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }})"
+          echo "[*] kernel: $KVER ($KERNEL_REPO @ $KERNEL_BRANCH)"
           case "$KVER" in 4.19.*) ;; *) echo "::error::this workflow wires the 4.19 hooks and kebab device bits - $KVER is not a 4.19 tree, patch math will not hold"; exit 1 ;; esac
 
       - name: Merge AOSP android13-4.19 state (optional)
         id: merge-aosp
         if: ${{ inputs.merge_aosp_common }}
         shell: bash
+        env:
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
         run: |
           cd kernel_workspace
           git fetch --depth=200 https://android.googlesource.com/kernel/common android13-4.19 2>/dev/null \
             || { echo "::warning::could not reach googlesource - skipping ACK merge, the LineageOS tree already carries the last 4.19 ASB merges"; exit 0; }
-          if git merge --no-edit FETCH_HEAD >/dev/null 2>&1; then
+          ACK="$(git rev-parse FETCH_HEAD)"
+          for deeper in 2000 8000; do
+            git merge-base HEAD "$ACK" >/dev/null 2>&1 && break
+            git fetch --deepen="$deeper" origin "$KERNEL_BRANCH" 2>/dev/null || true
+            git fetch --deepen="$deeper" https://android.googlesource.com/kernel/common android13-4.19 2>/dev/null || true
+          done
+          if ! git merge-base HEAD "$ACK" >/dev/null 2>&1; then
+            echo "::warning::this tree and android13-4.19 share no history within reach of a shallow fetch - ACK merge skipped, building the source tree as-is"
+            echo "aosp_merge=no-common-history" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.email "ci@local"
+          git config user.name "ci"
+          if git merge --no-edit "$ACK" >/dev/null 2>&1; then
             echo "[+] android13-4.19 ACK merged clean"
             echo "aosp_merge=merged" >> "$GITHUB_OUTPUT"
           else
@@ -170,7 +229,7 @@ jobs:
           if [ "${{ inputs.hook_mode }}" = "manual_hooks" ]; then
             HOOKS="$RUNNER_TEMP/ksu_hooks_sukisu_4.19.patch"
             for i in 1 2 3; do
-              curl -LSs --retry 3 -o "$HOOKS" \
+              curl -fLSs --retry 3 -o "$HOOKS" \
                 https://raw.githubusercontent.com/SukiSU-Nova/SukiSU_patch/main/4.19/ksu_hooks_sukisu_4.19.patch && break
               echo "::warning::hooks patch fetch attempt $i failed, retrying"
               sleep 10
@@ -188,15 +247,6 @@ jobs:
           else
             echo "[i] branch_link mode: no source hooks, CONFIG_KSU_HACK_ARM64_BRANCH_LINK patches the call sites at runtime (4.19+ arm64 is its home turf)"
           fi
-
-      - name: SUSFS on kebab - no working pairing today
-        if: ${{ inputs.enable_susfs }}
-        shell: bash
-        run: |
-          echo "::error::susfs on kebab is a dead end right now, and this build stops here instead of shipping a fake one."
-          echo "::error::Nova's susfs dispatch expects the post-v1.5.5 ABI (SUSFS_MAGIC, path-based structs). The only susfs for 4.19 is kernel-4.19 v1.5.5 (frozen Feb 2025, ino-based ABI) - no Nova commit, old or new, ever paired with it."
-          echo "::error::what would fix it: porting susfs v2.4.0 (the gki line) to this CAF 4.19 tree. That is a real project, not a workflow toggle."
-          exit 1
 
       - name: Apply vendored wild patches (what fits)
         id: wild
@@ -258,12 +308,15 @@ jobs:
 
       - name: Configure
         shell: bash
+        env:
+          DEFCONFIGS: ${{ inputs.defconfigs }}
         run: |
           cd kernel_workspace
-          export PATH="$HOSTBIN:$TC_DIR/bin:$PATH"
+          DEFCONFIG_TARGETS="$(printf '%s' "$DEFCONFIGS" | tr -cd 'A-Za-z0-9._/ -')"
+          export PATH="$CCBIN:$HOSTBIN:$TC_DIR/bin:$PATH"
           echo "[i] host tools: system gcc with /usr/bin/ld shimmed ahead of proton's bin (clang-13's bundled ld can't read the runner's .relr.dyn); the target itself is all clang"
           make O=out ARCH=arm64 LLVM=1 HOSTCC=gcc \
-            CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- ${{ inputs.defconfigs }}
+            CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- $DEFCONFIG_TARGETS
           CFG="scripts/config --file out/.config"
           $CFG -e KSU -e SECURITY_DMESG_RESTRICT -e KSU_NOPRINTK -d KSU_DEBUG -d KSU_FEATURE_ADBROOT -d KSU_SUSFS
           [ "${{ inputs.hook_mode }}" = "branch_link" ] && $CFG -e KSU_HACK_ARM64_BRANCH_LINK || true
@@ -278,7 +331,7 @@ jobs:
         shell: bash
         run: |
           cd kernel_workspace
-          export PATH="$HOSTBIN:$TC_DIR/bin:$PATH"
+          export PATH="$CCBIN:$HOSTBIN:$TC_DIR/bin:$PATH"
           MAKEFLAGS="O=out ARCH=arm64 LLVM=1 HOSTCC=gcc CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu-"
           if ! make $MAKEFLAGS -j"$(nproc)" 2>&1 | tee ../build.log; then
             echo "::error::kernel compile failed - last 60 lines of the log:"
@@ -295,6 +348,7 @@ jobs:
             fi
           done
           grep -q "^kernel_image=" "$GITHUB_OUTPUT" || { echo "::error::no kernel image in out/arch/arm64/boot - the compile produced nothing flashable"; exit 1; }
+          ccache -s 2>/dev/null | grep -iE 'hit|size' || true
           [ -f out/arch/arm64/boot/Image.gz-dtb ] || echo "::warning::no Image.gz-dtb - flashing Image.gz keeps the stock dtb from the boot partition"
 
       - name: Verify the build is what it says it is
@@ -309,34 +363,43 @@ jobs:
 
       - name: Package AnyKernel3 zip
         shell: bash
+        env:
+          ANYKERNEL_REPO: ${{ inputs.anykernel_repo }}
+          DEVICE_NAMES: ${{ inputs.device_names }}
+          KERNEL_NAME: ${{ inputs.kernel_name }}
         run: |
           cd kernel_workspace
           KVER="${{ steps.clone-kernel.outputs.kver }}"
           IMG="${{ steps.compile.outputs.kernel_image }}"
           for i in 1 2 3; do
-            git clone --depth=1 "${{ inputs.anykernel_repo }}" "$RUNNER_TEMP/ak3" && break
+            git clone --depth=1 "$ANYKERNEL_REPO" "$RUNNER_TEMP/ak3" && break
             echo "::warning::AnyKernel3 clone attempt $i failed, retrying"
             sleep 10
           done
           [ -f "$RUNNER_TEMP/ak3/tools/ak3-core.sh" ] || { echo "::error::AnyKernel3 would not clone or is not ak3 layout"; exit 1; }
           cp "out/arch/arm64/boot/$IMG" "$RUNNER_TEMP/ak3/$IMG"
+          KERNEL_LABEL="$(printf '%s' "$KERNEL_NAME" | tr -cd 'A-Za-z0-9 ._+-')"
           {
             echo '# AnyKernel3 - kebab (OnePlus 8T)'
-            echo 'properties() {'
-            echo "kernel.string=${{ inputs.kernel_name }} (${KVER}) by @Dev_DcS@"
+            echo "properties() { '"
+            echo "kernel.string=${KERNEL_LABEL} (${KVER}) by @Dev_DcS"
             echo 'do.devicecheck=1'
             echo 'do.modules=0'
             echo 'do.systemless=1'
             echo 'do.cleanup=1'
             echo 'do.cleanuponabort=0'
             i=1
-            for name in $(echo "${{ inputs.device_names }}" | tr ',' ' '); do
+            for name in $(printf '%s' "$DEVICE_NAMES" | tr -cd 'A-Za-z0-9._, -' | tr ',' ' '); do
               echo "device.name$i=$name"
               i=$((i+1))
             done
-            echo '}'
+            echo "'; }"
+            echo 'BLOCK=/dev/block/bootdevice/by-name/boot;'
+            echo 'IS_SLOT_DEVICE=auto;'
+            echo 'RAMDISK_COMPRESSION=auto;'
+            echo 'PATCH_VBMETA_FLAG=auto;'
             echo 'block=/dev/block/bootdevice/by-name/boot;'
-            echo '.is_slot_device=auto;'
+            echo 'is_slot_device=auto;'
             echo 'ramdisk_compression=auto;'
             echo 'patch_vbmeta_flag=auto;'
             echo '. tools/ak3-core.sh;'
@@ -345,6 +408,7 @@ jobs:
             echo 'write_boot;'
             echo 'ui_print " " "  -> kebab nova kernel flashed";'
           } > "$RUNNER_TEMP/ak3/anykernel.sh"
+          sh -n "$RUNNER_TEMP/ak3/anykernel.sh" || { echo "::error::the generated anykernel.sh does not parse - not zipping a flasher that dies on its first line"; exit 1; }
           ZIP_NAME="kebab-${KVER}-SukiSU-Nova-AnyKernel3.zip"
           (cd "$RUNNER_TEMP/ak3" && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
           echo "[+] zip: $ZIP_NAME"
@@ -352,11 +416,14 @@ jobs:
       - name: BuildInfo & Upload
         id: buildinfo
         shell: bash
+        env:
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
         run: |
           KVER="${{ steps.clone-kernel.outputs.kver }}"
           cat << EOF > BuildInfo.txt
           Device: OnePlus 8T (kebab, SD865 / kona)
-          Kernel: ${KVER} (${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }})
+          Kernel: ${KVER} (${KERNEL_REPO} @ ${KERNEL_BRANCH})
           Root: SukiSU Nova builtin @ $(cat sukisu_commit.txt 2>/dev/null || echo '?')
           Hooks: ${{ inputs.hook_mode }}
           SUSFS: not available on kebab - Nova's susfs dispatch targets the post-v1.5.5 ABI, the frozen kernel-4.19 v1.5.5 predates it, and no commit ever paired with the old one. Turning enable_susfs on hard-fails with the full reason.
@@ -374,7 +441,7 @@ jobs:
           echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload kernel zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.buildinfo.outputs.zip_name }}"
           path: |

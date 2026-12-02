@@ -36,6 +36,13 @@ recover. (Pixel 8 and 11 owners: congratulations, you're the QA team now. :P)
   build_folkpatch** — per-root families.
 - **build-finasu-xiaomi.yml** — FinaSU for Xiaomi targets.
 - **build-integrity-tools / build-supplements** — companion tools and modules.
+- **test-unified-gki / test-unified-initboot / test-unified-supplements** — trial
+  run of one workflow per job type instead of one per root family.
+  `test-unified-gki` covers every root variant, the experiment forks, the APatch
+  family and the Xiaomi profile from a single run form: pick the root, then
+  switch features with one comma list (`default,-mosey,rekernel`). Its steps
+  live in `.github/scripts/unified/`. The per-family workflows above stay as
+  they are until these have proven themselves on real runs.
 
 ## Baked in
 

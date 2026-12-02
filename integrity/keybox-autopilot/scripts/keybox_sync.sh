@@ -6,6 +6,12 @@ DIR="$(dirname "$0")"
 
 MODE="${1:-now}"
 mkdir -p "$DATA"
+if ! lock_sync; then
+  log "sync skipped ($MODE): another sync is still running"
+  exit 0
+fi
+trap unlock_sync EXIT
+trap 'exit 1' HUP INT TERM
 log "sync start ($MODE)"
 
 SOURCE_URL="$(cfg SOURCE_URL)"
@@ -18,6 +24,25 @@ store_dir="$(dirname "$KEYBOX_DEST")"
 if [ ! -d "$store_dir" ]; then
   log "backend dir $store_dir missing - is TrickyStore/TEESimulator installed? skipping keybox install"
 fi
+
+PENDING="$DATA/keybox.pending.xml"
+check_state="off"
+
+install_keybox() {
+  local src="$1" tmp="$KEYBOX_DEST.new"
+  if [ -f "$KEYBOX_DEST" ] && cmp -s "$src" "$KEYBOX_DEST"; then
+    log "keybox unchanged - left in place"
+    return 0
+  fi
+  cp -f "$KEYBOX_DEST" "$KEYBOX_DEST.bak" 2>/dev/null
+  if cp -f "$src" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$KEYBOX_DEST"; then
+    log "installed new keybox -> $KEYBOX_DEST (revocation check: $check_state)"
+    return 0
+  fi
+  rm -f "$tmp"
+  log "could not write $KEYBOX_DEST"
+  return 1
+}
 
 # ---- 1. keybox -------------------------------------------------------------
 if [ -z "$SOURCE_URL" ]; then
@@ -34,25 +59,46 @@ else
       rm -f "$TMP"
     else
       revoked=0
+      [ "$CHECK_REVOCATION" = "1" ] && check_state="UNVERIFIED"
       if [ "$CHECK_REVOCATION" = "1" ] && command -v openssl >/dev/null 2>&1; then
         STATUS="$DATA/.status.json"
+        CERTS="$DATA/.certs"
         if fetch "https://android.googleapis.com/attestation/status" "$STATUS"; then
           # pull each cert's serial (hex, lowercase, no leading zeros) and look
           # it up in Google's status list. Any hit -> refuse the whole keybox.
-          awk '/-----BEGIN CERTIFICATE-----/{c=1} c{print} /-----END CERTIFICATE-----/{c=0; print "###"}' "$TMP" \
-            | csplit -sz -f "$DATA/.c" - '/###/' '{*}' 2>/dev/null || true
-          for cf in "$DATA"/.c*; do
+          rm -rf "$CERTS"; mkdir -p "$CERTS"
+          awk -v dir="$CERTS" '
+            /-----BEGIN CERTIFICATE-----/ {
+              n++; c = 1
+              sub(/^.*-----BEGIN CERTIFICATE-----/, "-----BEGIN CERTIFICATE-----")
+            }
+            c {
+              sub(/^[ \t]+/, ""); sub(/\r$/, "")
+              last = ($0 ~ /-----END CERTIFICATE-----/)
+              if (last) sub(/-----END CERTIFICATE-----.*$/, "-----END CERTIFICATE-----")
+              print > (dir "/" n ".pem")
+              if (last) { c = 0; close(dir "/" n ".pem") }
+            }
+          ' "$TMP"
+          checked=0
+          for cf in "$CERTS"/*.pem; do
             [ -f "$cf" ] || continue
-            sed -i '/###/d' "$cf" 2>/dev/null
             ser="$(openssl x509 -in "$cf" -noout -serial 2>/dev/null | cut -d= -f2 | tr 'A-F' 'a-f' | sed 's/^0*//')"
-            if [ -n "$ser" ] && grep -qi "\"$ser\"" "$STATUS"; then
+            [ -n "$ser" ] || continue
+            checked=$((checked + 1))
+            if grep -qi "\"$ser\"" "$STATUS"; then
               log "REVOKED serial $ser found in Google status list - refusing keybox"
               revoked=1
             fi
-            rm -f "$cf"
           done
-          rm -f "$STATUS"
+          rm -rf "$CERTS" "$STATUS"
+          if [ "$checked" -gt 0 ]; then
+            check_state="passed ($checked certs)"
+          else
+            log "UNVERIFIED: no certificate serial could be read from the keybox - proceeding"
+          fi
         else
+          rm -f "$STATUS"
           log "could not fetch attestation status list - proceeding (unverified)"
         fi
       elif [ "$CHECK_REVOCATION" = "1" ]; then
@@ -61,13 +107,10 @@ else
 
       if [ "$revoked" = "0" ]; then
         if [ -d "$store_dir" ]; then
-          cp -f "$KEYBOX_DEST" "$KEYBOX_DEST.bak" 2>/dev/null
-          cp -f "$TMP" "$KEYBOX_DEST"
-          chmod 600 "$KEYBOX_DEST" 2>/dev/null
-          log "installed new keybox -> $KEYBOX_DEST"
+          install_keybox "$TMP" && rm -f "$PENDING"
         else
           log "staged keybox at $TMP (backend dir missing)"
-          cp -f "$TMP" "$DATA/keybox.pending.xml"
+          cp -f "$TMP" "$PENDING"
         fi
       fi
       rm -f "$TMP"
@@ -75,8 +118,14 @@ else
   fi
 fi
 
+if [ -f "$PENDING" ] && [ -d "$store_dir" ]; then
+  check_state="done when it was staged"
+  install_keybox "$PENDING" && rm -f "$PENDING"
+fi
+
 # ---- 2. target list --------------------------------------------------------
 if [ -d "$store_dir" ]; then
+  [ -f "$TARGET_DEST" ] && [ ! -f "$TARGET_DEST.orig" ] && cp -f "$TARGET_DEST" "$TARGET_DEST.orig"
   TL="$DATA/.targets.build"; : > "$TL"
   if [ "$APPLY_RECOMMENDED" = "1" ]; then
     echo "$RECOMMENDED" >> "$TL"

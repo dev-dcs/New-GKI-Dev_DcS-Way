@@ -17,8 +17,10 @@ command -v resetprop >/dev/null 2>&1 && have_resetprop=1
 while IFS= read -r line; do
   case "$line" in ''|\#*) continue ;; esac
 
+  set -f
   # shellcheck disable=SC2086 # intentional split into: prop name value
   set -- $line
+  set +f
   if [ "$1" = "prop" ]; then
     name="$2"; val="$3"
     [ -n "$name" ] || continue

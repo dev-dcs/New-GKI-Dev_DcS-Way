@@ -39,11 +39,12 @@ concurrency:
 jobs:
   supplements:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout (for Keybox Autopilot + fetch script)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Prepare output folder
         shell: bash
@@ -55,10 +56,12 @@ jobs:
 
       - name: Fetch FinaSU manager APK
         shell: bash
+        env:
+          MANAGER_TAG: ${{ inputs.manager_tag }}
         run: |
           OUT="$GITHUB_WORKSPACE/Supplements"
           REPO="LyraVoid/FinaSU"
-          TAG="${{ inputs.manager_tag }}"
+          TAG="$MANAGER_TAG"
           if [ -z "$TAG" ]; then
             TAG="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)"
           fi
@@ -74,10 +77,12 @@ jobs:
 
       - name: Fetch NoMount module
         shell: bash
+        env:
+          NOMOUNT_TAG: ${{ inputs.nomount_tag }}
         run: |
           OUT="$GITHUB_WORKSPACE/Supplements"
           REPO="maxsteeel/nomount"
-          TAG="${{ inputs.nomount_tag }}"
+          TAG="$NOMOUNT_TAG"
           if [ -z "$TAG" ]; then
             TAG="$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)"
           fi
@@ -114,7 +119,7 @@ jobs:
           echo "----- MANIFEST -----"; cat Supplements/MANIFEST.txt
 
       - name: Upload Supplements.zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Supplements
           path: Supplements.zip
@@ -122,14 +127,14 @@ jobs:
 
       - name: Upload Manager APK
         if: ${{ hashFiles('Supplements/Manager/*.apk') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: FinaSU-Manager
           path: Supplements/Manager/*.apk
 
       - name: Upload NoMount module
         if: ${{ hashFiles('Supplements/NoMount/*.zip') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: NoMount
           path: Supplements/NoMount/*.zip

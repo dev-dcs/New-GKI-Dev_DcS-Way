@@ -1,10 +1,10 @@
 name: Build KernelSU Family (6.1 / 6.6 / 6.12) + Mosey Extended
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.kernel_build_version }}-${{ inputs.root_variant }}
   cancel-in-progress: false
 
 on:
@@ -149,15 +149,21 @@ jobs:
   generate-matrix:
     name: "Resolve Kernel & Root Matrix"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Build Dynamic Matrix JSON
         id: set-matrix
         shell: bash
+        env:
+          REQ_LTS: ${{ inputs.gki_lts_version }}
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
         run: |
           python3 - << 'EOF'
           import base64
@@ -170,9 +176,25 @@ jobs:
           import urllib.request
 
           req_family = "${{ inputs.kernel_build_version }}"
-          req_lts = "${{ inputs.gki_lts_version }}".strip()
+          req_lts = os.environ.get("REQ_LTS", "").strip()
           req_kmi = "auto"
           req_root = "${{ inputs.root_variant }}"
+
+          def refuse(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          kernel_name = os.environ.get("KERNEL_NAME", "")
+          if not re.fullmatch(r"[A-Za-z0-9._-]*", kernel_name):
+              refuse(f"kernel_name '{kernel_name}' may only hold letters, digits and ._-")
+          susfs_ref = os.environ.get("SUSFS_REF", "")
+          if not re.fullmatch(r"[A-Za-z0-9._/-]*", susfs_ref):
+              refuse(f"susfs_ref '{susfs_ref}' does not look like a commit, tag or branch name")
+          mosey_mac = os.environ.get("MOSEY_MAC")
+          if mosey_mac is not None:
+              first = int(mosey_mac[:2], 16) if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mosey_mac) else None
+              if first is None or first & 1 or not first & 2:
+                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d")
           if req_root == "All":
               roots = ["KernelSU-Next", "KernelSU", "SukiSU-Ultra", "BakaSU", "KowSU"]
           else:
@@ -208,8 +230,11 @@ jobs:
           def gitiles(repo, ref, path):
               return base64.b64decode(fetch(f"{GOOGLE}/{repo}/+/refs/heads/{ref}/{path}?format=TEXT")).decode("utf-8", "replace")
 
+          _branches = []
           def manifest_branches():
-              return list(json.loads(fetch(f"{GOOGLE}/kernel/manifest/+refs/heads?format=JSON").decode().split("\n", 1)[1]))
+              if not _branches:
+                  _branches.extend(json.loads(fetch(f"{GOOGLE}/kernel/manifest/+refs/heads?format=JSON").decode().split("\n", 1)[1]))
+              return list(_branches)
 
           _seen = {}
           def branch_info(manifest_branch):
@@ -251,13 +276,7 @@ jobs:
               the newest dated release branch that is.
               """
               name = fam["kernel_version"]
-              lts = branch_info(f"common-{name}-lts")
-              try:
-                  dated = sorted((b for b in manifest_branches()
-                                  if re.fullmatch(rf"common-{re.escape(name)}-\d{{4}}-\d{{2}}", b)), reverse=True)
-              except Exception as e:
-                  print(f"::warning::could not list Google's release branches ({e})")
-                  dated = []
+              lts, dated, want = wanted_gen(fam, kmi)
 
               def releases(gen):
                   seen_one = False
@@ -273,12 +292,6 @@ jobs:
                       if i["kmi"] == gen:
                           yield i
 
-              if kmi.isdigit():
-                  want = int(kmi)
-              else:
-                  want = next((i["kmi"] for i in map(branch_info, dated) if i and i["kmi"]), None)
-                  if want is None and lts:
-                      want = lts["kmi"]
               if want is None:
                   print(f"::error::{name}: could not read Google's branches to work out the KMI generation. "
                         f"Nothing built - run it again.")
@@ -314,7 +327,7 @@ jobs:
 
           req_all = req_lts.upper() == "ALL"
 
-          def wanted_gen(fam):
+          def wanted_gen(fam, kmi=None):
               """The -lts branch info, the family's dated release branches (newest
               first), and the KMI generation we build for (req_kmi, or the newest
               Google has)."""
@@ -326,8 +339,9 @@ jobs:
               except Exception as e:
                   print(f"::warning::could not list Google's release branches ({e})")
                   dated = []
-              if req_kmi.isdigit():
-                  gen = int(req_kmi)
+              kmi = req_kmi if kmi is None else kmi
+              if kmi.isdigit():
+                  gen = int(kmi)
               else:
                   gen = next((i["kmi"] for i in map(branch_info, dated) if i and i["kmi"]), None)
                   if gen is None and lts:
@@ -439,13 +453,16 @@ jobs:
       matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
     steps:
       - name: Checkout WildKernels Fork Repository (for finasu_compat / bakasu_compat / susfs scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Maximize Runner Disk Space
         shell: bash
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
+          for junk in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
+            sudo rm -rf "$junk" &
+          done
+          sudo docker image prune --all --force >/dev/null 2>&1 &
+          wait
           df -h
 
       - name: Install Build Dependencies
@@ -458,18 +475,18 @@ jobs:
             python3 python3-pip rsync unzip wget xz-utils zip zstd \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           mkdir -p ~/bin
-          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Restore Build Cache (${{ matrix.cache_type }})
         if: ${{ inputs.use_cache }}
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cache/bazel
             ~/.cache/ccache
-          key: wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}
+          key: wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-
             wildkernel-mosey-${{ matrix.kernel_version }}-
@@ -480,7 +497,15 @@ jobs:
         run: |
           mkdir -p kernel_workspace && cd kernel_workspace
           repo init -u https://android.googlesource.com/kernel/manifest -b "${{ matrix.manifest_branch }}" --depth=1
-          repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync
+          for attempt in 1 2 3; do
+            repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::repo sync failed three times in a row - googlesource is not having a good day"
+              exit 1
+            fi
+            echo "::warning::repo sync attempt $attempt failed, trying again in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
 
           cd common
           VERSION=$(grep -E '^VERSION = ' Makefile | awk '{print $3}')
@@ -526,7 +551,8 @@ jobs:
             [ -z "${SUSFS_CLONE_FAILED:-}" ] || { echo "::error::susfs4ksu would not clone from either mirror while enable_susfs is on - not shipping a susfs-less 'susfs' kernel"; exit 1; }
             [ -d susfs4ksu/kernel_patches ] || { echo "::error::susfs4ksu checkout has no kernel_patches/ - wrong branch or a force-push ate it"; exit 1; }
           fi
-          git clone --depth=1 https://github.com/thelok1s/mosey-extended.git mosey_extended
+          git clone --depth=1 https://github.com/thelok1s/mosey-extended.git mosey_extended \
+            || echo "::warning::mosey-extended would not clone - no later step reads it, carrying on"
 
       - name: Integrate Root Implementation (${{ matrix.root_variant }})
         if: ${{ matrix.root_variant != 'NoRoot' }}
@@ -597,12 +623,59 @@ jobs:
 
       - name: Apply SUSFS (${{ matrix.susfs_branch }}) & Regular WildKernels Feature Patches
         shell: bash
+        env:
+          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
           cd kernel_workspace
           PATCH_DIR="$GITHUB_WORKSPACE/kernel_workspace/wild_patches"
           SUSFS_DIR="$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu"
           KVER_SHORT="${{ matrix.kver }}"
           SUBLEVEL="${{ steps.sync-kernel.outputs.resolved_sublevel }}"
+
+          pushd common >/dev/null
+          case "${{ inputs.security_patches }}" in
+            latest-cve)
+              echo "[+] security_patches=latest-cve: topping up with post-release stable CVE fixes..."
+              git config user.email "ci@local" 2>/dev/null || true
+              git config user.name "ci" 2>/dev/null || true
+              KVER="$(make -s kernelversion 2>/dev/null || true)"
+              SERIES="$(echo "$KVER" | cut -d. -f1-2)"
+              OUTD="$GITHUB_WORKSPACE/cve-out"; mkdir -p "$OUTD"
+              OKF="$OUTD/cve-applied.txt"; SKF="$OUTD/cve-skipped.txt"; : > "$OKF"; : > "$SKF"
+              STABLE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
+              if git fetch --no-tags --depth=400 "$STABLE" "linux-${SERIES}.y:refs/cve_tip" "refs/tags/v${KVER}:refs/tags/v${KVER}" 2>/dev/null; then
+                for d in 800 1600 3200; do
+                  git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null && break
+                  git fetch --no-tags --deepen="$d" "$STABLE" "linux-${SERIES}.y:refs/cve_tip" 2>/dev/null || break
+                done
+                if git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null; then
+                  mapfile -t SHAS < <(git rev-list --reverse "v${KVER}..refs/cve_tip" 2>/dev/null)
+                  echo "[i] ${SERIES}: ${#SHAS[@]} post-${KVER} stable commits to try"
+                  for sha in "${SHAS[@]}"; do
+                    subj="$(git log -1 --format='%s' "$sha" 2>/dev/null || true)"
+                    if git format-patch -1 --stdout "$sha" 2>/dev/null | git am --3way >/dev/null 2>&1; then
+                      echo "$sha  $subj" >> "$OKF"
+                    else
+                      git am --abort >/dev/null 2>&1 || true
+                      echo "$sha  $subj" >> "$SKF"
+                    fi
+                  done
+                  echo "[+] latest-cve: applied $(wc -l < "$OKF" | tr -d ' '), skipped $(wc -l < "$SKF" | tr -d ' ') (lists in cve-out/)"
+                else
+                  echo "::warning::latest-cve: base tag v${KVER} not reachable in the synced tree; skipping CVE top-up (monthly base is unchanged)"
+                fi
+              else
+                echo "::warning::latest-cve: could not fetch the stable tree for ${SERIES}; skipping CVE top-up"
+              fi
+              ;;
+            none)
+              echo "[i] security_patches=none: building the base exactly as pinned"
+              ;;
+            *)
+              echo "[i] security_patches=monthly: latest tagged GKI/LTS base carries the Android monthly CVE set"
+              ;;
+          esac
+          popd >/dev/null
 
           if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" = "NoRoot" ]; then
             echo "::error::NoRoot + enable_susfs: with no KSU driver there is no KSU_SUSFS Kconfig, so fs/susfs.c never compiles - the zip would be plain GKI wearing a susfs nametag. Turn susfs off or pick a root variant."
@@ -611,10 +684,21 @@ jobs:
 
 
           if [ "${{ inputs.enable_susfs }}" = "true" ] && [ "${{ matrix.root_variant }}" != "KowSU" ]; then
-            if [ -n "${{ inputs.susfs_ref }}" ]; then
+            if [ -n "$SUSFS_REF" ]; then
               if [ -d "$SUSFS_DIR/.git" ]; then
-                git -C "$SUSFS_DIR" fetch --depth=1 origin "${{ inputs.susfs_ref }}" 2>/dev/null || git -C "$SUSFS_DIR" fetch --unshallow origin
-                git -C "$SUSFS_DIR" checkout -q FETCH_HEAD 2>/dev/null || git -C "$SUSFS_DIR" checkout -q "${{ inputs.susfs_ref }}" || { echo "::error::susfs_ref '${{ inputs.susfs_ref }}' not resolvable in susfs4ksu"; exit 1; }
+                if git -C "$SUSFS_DIR" fetch --depth=1 origin "$SUSFS_REF" 2>/dev/null; then
+                  SUSFS_WANT="FETCH_HEAD"
+                else
+                  git -C "$SUSFS_DIR" fetch --unshallow origin 2>/dev/null || git -C "$SUSFS_DIR" fetch origin
+                  SUSFS_WANT="$SUSFS_REF"
+                fi
+                SUSFS_COMMIT="$(git -C "$SUSFS_DIR" rev-parse -q --verify "${SUSFS_WANT}^{commit}" 2>/dev/null || true)"
+                if [ -z "$SUSFS_COMMIT" ]; then
+                  echo "::error::susfs_ref '$SUSFS_REF' not resolvable in susfs4ksu"
+                  exit 1
+                fi
+                git -C "$SUSFS_DIR" checkout -q "$SUSFS_COMMIT"
+                echo "[+] SUSFS pinned to $SUSFS_REF (${SUSFS_COMMIT:0:10})"
               else
                 echo "::warning::susfs_ref set but susfs4ksu is vendored (no .git) - ref ignored"
               fi
@@ -676,15 +760,15 @@ jobs:
             *)         U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch" ;;
           esac
           [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
-          if find . -name "*.rej" | grep -q .; then
+          LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
+          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
             echo "::warning::tolerated patches left rejects behind:"
-            find . -name "*.rej" | sed 's/^/  reject: /'
+            printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
-          find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
           if [ "${{ inputs.enable_bbg }}" = "true" ]; then
             echo "[+] Integrating Baseband Guard (BBG)..."
-            curl -LSs https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash || true
+            curl -fLSs --retry 3 https://github.com/vc-teahouse/Baseband-guard/raw/028ff7fd509e2104596da7cc1ef8e6ce2a0c9082/setup.sh | bash || true
             find "$PATCH_DIR" -name "*bbg*.patch" -exec sh -c 'patch -p1 --forward --fuzz=3 < "$1" || true' _ {} \;
             if [ -d security/baseband-guard ]; then
               sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
@@ -723,48 +807,12 @@ jobs:
             fi
           fi
 
-          case "${{ inputs.security_patches }}" in
-            latest-cve)
-              echo "[+] security_patches=latest-cve: topping up with post-release stable CVE fixes..."
-              git config user.email "ci@local" 2>/dev/null || true
-              git config user.name "ci" 2>/dev/null || true
-              KVER="$(make -s kernelversion 2>/dev/null || true)"
-              SERIES="$(echo "$KVER" | cut -d. -f1-2)"
-              OUTD="$GITHUB_WORKSPACE/cve-out"; mkdir -p "$OUTD"
-              OKF="$OUTD/cve-applied.txt"; SKF="$OUTD/cve-skipped.txt"; : > "$OKF"; : > "$SKF"
-              STABLE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
-              if git fetch --no-tags --depth=400 "$STABLE" "linux-${SERIES}.y:refs/cve_tip" "refs/tags/v${KVER}:refs/tags/v${KVER}" 2>/dev/null; then
-                for d in 800 1600 3200; do
-                  git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null && break
-                  git fetch --no-tags --deepen="$d" "$STABLE" "linux-${SERIES}.y:refs/cve_tip" 2>/dev/null || break
-                done
-                if git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null; then
-                  mapfile -t SHAS < <(git rev-list --reverse "v${KVER}..refs/cve_tip" 2>/dev/null)
-                  echo "[i] ${SERIES}: ${#SHAS[@]} post-${KVER} stable commits to try"
-                  for sha in "${SHAS[@]}"; do
-                    subj="$(git log -1 --format='%s' "$sha" 2>/dev/null || true)"
-                    if git format-patch -1 --stdout "$sha" 2>/dev/null | git am --3way >/dev/null 2>&1; then
-                      echo "$sha  $subj" >> "$OKF"
-                    else
-                      git am --abort >/dev/null 2>&1 || true
-                      echo "$sha  $subj" >> "$SKF"
-                    fi
-                  done
-                  echo "[+] latest-cve: applied $(wc -l < "$OKF" | tr -d ' '), skipped $(wc -l < "$SKF" | tr -d ' ') (lists in cve-out/)"
-                else
-                  echo "::warning::latest-cve: base tag v${KVER} not reachable in the synced tree; skipping CVE top-up (monthly base is unchanged)"
-                fi
-              else
-                echo "::warning::latest-cve: could not fetch the stable tree for ${SERIES}; skipping CVE top-up"
-              fi
-              ;;
-            none)
-              echo "[i] security_patches=none: building the base exactly as pinned"
-              ;;
-            *)
-              echo "[i] security_patches=monthly: latest tagged GKI/LTS base carries the Android monthly CVE set"
-              ;;
-          esac
+          if [ -d security/baseband-guard ] || [ -f security/nv_guard/nv_guard.c ]; then
+            if ! sh "$GITHUB_WORKSPACE/kernel-patches/lsm-slots/add-lsm-slots.sh" .; then
+              echo "::error::could not reserve LSM slots for Baseband-guard / nv_guard"
+              exit 1
+            fi
+          fi
 
           if [ "${{ inputs.enable_ntsync }}" = "true" ]; then
             echo "[+] Applying NTSync for ${{ matrix.kernel_version }}..."
@@ -787,8 +835,36 @@ jobs:
           fi
 
           if [ "${{ inputs.enable_droidspaces }}" = "true" ]; then
-            echo "[+] Applying DroidSpaces-OSS patches..."
-            find "$PATCH_DIR" -name "*droidspaces*.patch" -exec sh -c 'patch -p1 --forward --fuzz=3 < "$1" || true' _ {} \;
+            echo "[+] Applying DroidSpaces-OSS kernel patches..."
+            DSP="$PATCH_DIR/common/droidspaces"
+
+            apply_dsp_soft() {
+              f="$1"; label="$2"
+              if [ ! -f "$f" ]; then echo "::warning::DroidSpaces: $label patch not found ($f)"; return; fi
+              if patch -p1 -N -s --dry-run -i "$f" >/dev/null 2>&1; then
+                patch -p1 -N -s --no-backup-if-mismatch -i "$f"; echo "  [ok]   $label"
+              else
+                echo "::warning::DroidSpaces: $label did not apply on ${{ matrix.kernel_version }}; skipped"
+              fi
+            }
+            apply_dsp_soft "$DSP/0001-Return-ghost-task-if-task-is-null-and-is-requested-b.patch" "ghost-task pid.c guard"
+            apply_dsp_soft "$DSP/0001-Guard-USER_NS-for-non-root-users.patch" "USER_NS non-root guard"
+            apply_dsp_soft "$DSP/export_ipc_ns_for_rust_binder.patch" "export ipc_ns for rust binder (6.12 rust_binder.ko)"
+
+            case "$KVER_SHORT" in
+              6.12|6.13|6.14|6.15) KABI="$DSP/fix_sysvipc_kabi_a16-6.12.patch"; SLOTS="gendwarfksyms __kabi_ignored unions" ;;
+              *)                   KABI="$DSP/fix_sysvipc_kabi_6_7_8.patch";    SLOTS="ANDROID_KABI reserved slots 6/7/8" ;;
+            esac
+            echo "[+] SysV IPC: relocating sysvsem/sysvshm ($SLOTS) for ${KVER_SHORT}..."
+            if [ ! -f "$KABI" ]; then
+              echo "::error::DroidSpaces: SysV IPC kABI patch missing ($KABI)"; exit 1
+            fi
+            if ! patch -p1 -N --fuzz=3 --dry-run -i "$KABI" >/dev/null 2>&1; then
+              echo "::error::DroidSpaces: $(basename "$KABI") does not apply on ${{ matrix.kernel_version }} - refusing to enable CONFIG_SYSVIPC without the kABI relocation (would bootloop). Check the ANDROID_KABI reserved slots are still free in task_struct."
+              exit 1
+            fi
+            patch -p1 -N --fuzz=3 --no-backup-if-mismatch -i "$KABI"
+            echo "  [ok]   SysV IPC kABI relocation applied (task_struct CRC unchanged)"
           fi
 
           if [ "${{ inputs.enable_performance }}" = "true" ]; then
@@ -823,11 +899,11 @@ jobs:
             fi
           fi
 
-          if find . -name "*.rej" | grep -q .; then
+          LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
+          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
             echo "::warning::tolerated patches left rejects behind:"
-            find . -name "*.rej" | sed 's/^/  reject: /'
+            printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
-          find . \( -name "*.rej" -o -name "*.orig" \) -delete
 
       - name: Prepare Mosey wonder driver source (out-of-tree, cfg80211-only)
         if: ${{ inputs.mosey_mode != 'disabled' }}
@@ -837,420 +913,7 @@ jobs:
           SRC="$GITHUB_WORKSPACE/mosey_src"
           rm -rf "$SRC"; mkdir -p "$SRC"
 
-          cat > "$SRC/Kbuild" <<'KBUILD_EOF'
-          obj-m += wonder_mosey_wild.o
-          KBUILD_EOF
-
-          cat > "$SRC/wonder_mosey_wild.c" <<'WONDER_EOF'
-          // SPDX-License-Identifier: GPL-2.0
-          /*
-           * wonder_mosey_wild - fake "wonder" wiphy for Mosey (Quick Share / AirDrop)
-           *
-           * mosey_server wants a phy called "wonder" it can hang a monitor
-           * interface off (wonder0), tune to ch149 and poke with Broadcom-style
-           * vendor commands (OUI 0x001A11, subcmds 1..5). Pixel 9/10 get that from
-           * bcmdhd's wondertap, everything else gets this.
-           *
-           * Interface follows thelok1s/mosey-extended's README. This is a plain
-           * cfg80211 driver on purpose: phones ship cfg80211 as a vendor module but
-           * most never load mac80211, so depending on it would rule out half the
-           * devices out there.
-           *
-           * No radio behind it. Frames sent on wonder0 are dropped, nothing is ever
-           * received. It only exists so mosey_server's bring-up completes.
-           *
-           * Pixel 10 series (blazer) has native wondertap in the BCM4398 (bcmdhd), so
-           * there this driver is a no-op fallback - it loads only on devices that have
-           * no real wonder phy. The 5 GHz table leads with ch149/5745, the channel
-           * Quick Share / mosey uses, so an emulated phy advertises it first.
-           *
-           * @Dev_DcS
-           */
-
-          #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
-
-          #include <linux/module.h>
-          #include <linux/moduleparam.h>
-          #include <linux/etherdevice.h>
-          #include <linux/netdevice.h>
-          #include <linux/if_arp.h>
-          #include <linux/rtnetlink.h>
-          #include <linux/spinlock.h>
-          #include <linux/version.h>
-          #include <net/cfg80211.h>
-          #include <net/netlink.h>
-
-          #define WONDER_OUI		0x001A11
-          #define WONDER_MAX_IFACES	4
-
-          enum wonder_subcmd {
-          	WONDER_SET_FREQ		= 1,
-          	WONDER_SET_FILTER	= 2,
-          	WONDER_SET_FIXED_TX_RATE = 3,
-          	WONDER_SET_REG		= 4,
-          	WONDER_GET_IF_MAC_ADDR	= 5,
-          };
-
-          /*
-           * 5.12 moved interface add/del under the wiphy mutex and gave drivers
-           * cfg80211_{,un}register_netdevice() for it.
-           */
-          #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-          #define WONDER_WIPHY_MTX 1
-          #endif
-
-          static struct wiphy *wonder_wiphy;
-
-          /* ---- module params ---------------------------------------------------- */
-
-          static DEFINE_SPINLOCK(wonder_mac_lock);
-          static u8 wonder_mac[ETH_ALEN] = { 0x6a, 0xb0, 0x5d, 0xc7, 0x27, 0x3d };
-
-          static void wonder_get_mac(u8 *out)
-          {
-          	spin_lock_bh(&wonder_mac_lock);
-          	ether_addr_copy(out, wonder_mac);
-          	spin_unlock_bh(&wonder_mac_lock);
-          }
-
-          static int wonder_mac_set(const char *val, const struct kernel_param *kp)
-          {
-          	char buf[24];	/* "xx:xx:xx:xx:xx:xx" plus whatever echo tacks on */
-          	u8 mac[ETH_ALEN];
-
-          	if (strscpy(buf, val, sizeof(buf)) < 0)
-          		return -EINVAL;
-          	if (!mac_pton(strim(buf), mac))
-          		return -EINVAL;
-          	/* unicast + locally administered, same rule mosey-extended documents */
-          	if (!is_valid_ether_addr(mac) || !(mac[0] & 0x02))
-          		return -EINVAL;
-
-          	spin_lock_bh(&wonder_mac_lock);
-          	ether_addr_copy(wonder_mac, mac);
-          	spin_unlock_bh(&wonder_mac_lock);
-          	return 0;
-          }
-
-          static int wonder_mac_get(char *buf, const struct kernel_param *kp)
-          {
-          	u8 mac[ETH_ALEN];
-
-          	wonder_get_mac(mac);
-          	return sysfs_emit(buf, "%pM\n", mac);
-          }
-
-          static const struct kernel_param_ops wonder_mac_ops = {
-          	.set = wonder_mac_set,
-          	.get = wonder_mac_get,
-          };
-          module_param_cb(mac_addr, &wonder_mac_ops, NULL, 0644);
-          MODULE_PARM_DESC(mac_addr,
-          	"MAC handed back for vendor subcmd 5 (locally administered, default 6a:b0:5d:c7:27:3d)");
-
-          /*
-           * Nobody outside Google knows how mosey_server unpacks the subcmd 5 reply.
-           * 0 = bare 6 bytes in VENDOR_DATA, 1 = wrapped in nl attribute 1.
-           * Writable so it can be flipped on a live device without rebuilding.
-           */
-          static int mac_reply_fmt;
-          module_param(mac_reply_fmt, int, 0644);
-          MODULE_PARM_DESC(mac_reply_fmt, "Subcmd 5 reply: 0 = raw bytes (default), 1 = nla type 1");
-
-          /* ---- monitor netdev --------------------------------------------------- */
-
-          static netdev_tx_t wonder_xmit(struct sk_buff *skb, struct net_device *dev)
-          {
-          	dev->stats.tx_dropped++;
-          	dev_kfree_skb_any(skb);
-          	return NETDEV_TX_OK;
-          }
-
-          static const struct net_device_ops wonder_netdev_ops = {
-          	.ndo_start_xmit = wonder_xmit,
-          };
-
-          static void wonder_netdev_setup(struct net_device *dev)
-          {
-          	ether_setup(dev);
-          	dev->type = ARPHRD_IEEE80211_RADIOTAP;
-          	dev->header_ops = NULL;
-          	dev->hard_header_len = 0;
-          	dev->netdev_ops = &wonder_netdev_ops;
-          	dev->needs_free_netdev = true;
-          	dev->priv_flags |= IFF_NO_QUEUE;
-          	dev->flags &= ~IFF_MULTICAST;
-          }
-
-          static struct wireless_dev *wonder_add_iface(struct wiphy *wiphy, const char *name,
-          					     unsigned char name_assign_type,
-          					     enum nl80211_iftype type,
-          					     struct vif_params *params)
-          {
-          	struct wireless_dev *wdev;
-          	struct net_device *dev;
-          	u8 mac[ETH_ALEN];
-          	int count = 0;
-          	int err;
-
-          	if (type != NL80211_IFTYPE_MONITOR)
-          		return ERR_PTR(-EOPNOTSUPP);
-
-          	list_for_each_entry(wdev, &wiphy->wdev_list, list)
-          		count++;
-          	if (count >= WONDER_MAX_IFACES)
-          		return ERR_PTR(-EBUSY);
-
-          	dev = alloc_netdev(sizeof(*wdev), name, name_assign_type, wonder_netdev_setup);
-          	if (!dev)
-          		return ERR_PTR(-ENOMEM);
-
-          	wonder_get_mac(mac);
-          	eth_hw_addr_set(dev, mac);
-
-          	wdev = netdev_priv(dev);
-          	wdev->wiphy = wiphy;
-          	wdev->iftype = type;
-          	wdev->netdev = dev;
-          	dev->ieee80211_ptr = wdev;
-          	SET_NETDEV_DEV(dev, wiphy_dev(wiphy));
-
-          #ifdef WONDER_WIPHY_MTX
-          	err = cfg80211_register_netdevice(dev);
-          #else
-          	err = register_netdevice(dev);
-          #endif
-          	if (err) {
-          		free_netdev(dev);
-          		return ERR_PTR(err);
-          	}
-
-          	netif_carrier_on(dev);
-          	pr_info("%s up on %s\n", dev->name, wiphy_name(wiphy));
-          	return wdev;
-          }
-
-          /* caller holds RTNL (and the wiphy mutex on 5.12+) */
-          static void wonder_drop_iface(struct wireless_dev *wdev)
-          {
-          	if (!wdev->netdev)
-          		return;
-          #ifdef WONDER_WIPHY_MTX
-          	cfg80211_unregister_netdevice(wdev->netdev);
-          #else
-          	unregister_netdevice(wdev->netdev);
-          #endif
-          }
-
-          static int wonder_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
-          {
-          	wonder_drop_iface(wdev);
-          	return 0;
-          }
-
-          static int wonder_change_iface(struct wiphy *wiphy, struct net_device *dev,
-          			       enum nl80211_iftype type, struct vif_params *params)
-          {
-          	if (type != NL80211_IFTYPE_MONITOR)
-          		return -EOPNOTSUPP;
-          	/* cfg80211 WARNs if the driver says ok but iftype didn't follow */
-          	dev->ieee80211_ptr->iftype = type;
-          	return 0;
-          }
-
-          /*
-           * 6.13 started passing the netdev to .set_monitor_channel, and android16-6.12
-           * carries that change too while android15-6.6 and older don't. A version
-           * check gets that wrong (it did: this was keyed on 6.13 and broke on 6.12),
-           * so both forms are here and the compiler takes whichever one the ops
-           * struct of the tree being built against actually declares.
-           */
-          static int wonder_monitor_channel(struct cfg80211_chan_def *chandef)
-          {
-          	pr_debug("monitor channel %u MHz\n", chandef->chan->center_freq);
-          	return 0;
-          }
-
-          static int wonder_set_monitor_channel(struct wiphy *wiphy,
-          				      struct cfg80211_chan_def *chandef)
-          {
-          	return wonder_monitor_channel(chandef);
-          }
-
-          static int wonder_set_monitor_channel_dev(struct wiphy *wiphy,
-          					  struct net_device *dev,
-          					  struct cfg80211_chan_def *chandef)
-          {
-          	return wonder_monitor_channel(chandef);
-          }
-
-          #define WONDER_SET_MONITOR_CHANNEL					\
-          	__builtin_choose_expr(						\
-          		__same_type(((struct cfg80211_ops *)0)->set_monitor_channel, \
-          			    &wonder_set_monitor_channel_dev),		\
-          		wonder_set_monitor_channel_dev, wonder_set_monitor_channel)
-
-          static const struct cfg80211_ops wonder_cfg_ops = {
-          	.add_virtual_intf	= wonder_add_iface,
-          	.del_virtual_intf	= wonder_del_iface,
-          	.change_virtual_intf	= wonder_change_iface,
-          	.set_monitor_channel	= WONDER_SET_MONITOR_CHANNEL,
-          };
-
-          /* ---- vendor commands -------------------------------------------------- */
-
-          static int wonder_vendor_ack(struct wiphy *wiphy, struct wireless_dev *wdev,
-          			     const void *data, int len)
-          {
-          	/* subcmds 1-4 only configure hardware that isn't there */
-          	return 0;
-          }
-
-          static int wonder_vendor_get_mac(struct wiphy *wiphy, struct wireless_dev *wdev,
-          				 const void *data, int len)
-          {
-          	struct sk_buff *skb;
-          	u8 mac[ETH_ALEN];
-
-          	wonder_get_mac(mac);
-
-          	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, nla_total_size(ETH_ALEN));
-          	if (!skb)
-          		return -ENOMEM;
-
-          	if (READ_ONCE(mac_reply_fmt) == 1) {
-          		if (nla_put(skb, 1, ETH_ALEN, mac)) {
-          			kfree_skb(skb);
-          			return -EMSGSIZE;
-          		}
-          	} else {
-          		skb_put_data(skb, mac, ETH_ALEN);
-          	}
-
-          	return cfg80211_vendor_cmd_reply(skb);
-          }
-
-          #define WONDER_VCMD(_sub, _fn) {				\
-          	.info	= { .vendor_id = WONDER_OUI, .subcmd = (_sub) },\
-          	.doit	= (_fn),					\
-          	.policy	= VENDOR_CMD_RAW_DATA,				\
-          }
-
-          /*
-           * No NEED_WDEV flag: whether mosey_server targets the phy or wonder0
-           * isn't documented, and without the flag nl80211 takes either.
-           */
-          static const struct wiphy_vendor_command wonder_vendor_cmds[] = {
-          	WONDER_VCMD(WONDER_SET_FREQ, wonder_vendor_ack),
-          	WONDER_VCMD(WONDER_SET_FILTER, wonder_vendor_ack),
-          	WONDER_VCMD(WONDER_SET_FIXED_TX_RATE, wonder_vendor_ack),
-          	WONDER_VCMD(WONDER_SET_REG, wonder_vendor_ack),
-          	WONDER_VCMD(WONDER_GET_IF_MAC_ADDR, wonder_vendor_get_mac),
-          };
-
-          /* ---- bands ------------------------------------------------------------ */
-
-          #define CHAN2G(_ch, _freq) { .band = NL80211_BAND_2GHZ, .center_freq = (_freq), \
-          			     .hw_value = (_ch), .max_power = 20 }
-          #define CHAN5G(_ch, _freq) { .band = NL80211_BAND_5GHZ, .center_freq = (_freq), \
-          			     .hw_value = (_ch), .max_power = 20 }
-
-          static struct ieee80211_channel wonder_chan_2g[] = {
-          	CHAN2G(1, 2412), CHAN2G(6, 2437), CHAN2G(11, 2462),
-          };
-
-          static struct ieee80211_channel wonder_chan_5g[] = {
-          	/* ch149/5745 first: the channel Quick Share / mosey (Pixel "blazer") uses */
-          	CHAN5G(149, 5745), CHAN5G(153, 5765), CHAN5G(157, 5785), CHAN5G(161, 5805),
-          	CHAN5G(36, 5180), CHAN5G(44, 5220),
-          };
-
-          static struct ieee80211_rate wonder_rates_2g[] = {
-          	{ .bitrate = 10 }, { .bitrate = 20 }, { .bitrate = 55 }, { .bitrate = 110 },
-          	{ .bitrate = 60 }, { .bitrate = 120 }, { .bitrate = 240 }, { .bitrate = 540 },
-          };
-
-          /* 5 GHz has no CCK, so it gets the OFDM tail of the same table */
-          static struct ieee80211_supported_band wonder_band_2g = {
-          	.band		= NL80211_BAND_2GHZ,
-          	.channels	= wonder_chan_2g,
-          	.n_channels	= ARRAY_SIZE(wonder_chan_2g),
-          	.bitrates	= wonder_rates_2g,
-          	.n_bitrates	= ARRAY_SIZE(wonder_rates_2g),
-          };
-
-          static struct ieee80211_supported_band wonder_band_5g = {
-          	.band		= NL80211_BAND_5GHZ,
-          	.channels	= wonder_chan_5g,
-          	.n_channels	= ARRAY_SIZE(wonder_chan_5g),
-          	.bitrates	= wonder_rates_2g + 4,
-          	.n_bitrates	= ARRAY_SIZE(wonder_rates_2g) - 4,
-          };
-
-          /* ---- init / exit ------------------------------------------------------ */
-
-          static int __init wonder_init(void)
-          {
-          	struct wiphy *wiphy;
-          	u8 mac[ETH_ALEN];
-          	int err;
-
-          	wiphy = wiphy_new_nm(&wonder_cfg_ops, 0, "wonder");
-          	if (!wiphy)
-          		return -ENOMEM;
-
-          	wonder_get_mac(mac);
-          	ether_addr_copy(wiphy->perm_addr, mac);
-
-          	wiphy->interface_modes = BIT(NL80211_IFTYPE_MONITOR);
-          	wiphy->bands[NL80211_BAND_2GHZ] = &wonder_band_2g;
-          	wiphy->bands[NL80211_BAND_5GHZ] = &wonder_band_5g;
-          	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
-          	wiphy->vendor_commands = wonder_vendor_cmds;
-          	wiphy->n_vendor_commands = ARRAY_SIZE(wonder_vendor_cmds);
-          	/* mosey may ask for an "active" monitor; nothing here cares either way */
-          	wiphy->features |= NL80211_FEATURE_ACTIVE_MONITOR;
-
-          	err = wiphy_register(wiphy);
-          	if (err) {
-          		pr_err("wiphy_register: %d (is the phy name 'wonder' taken?)\n", err);
-          		wiphy_free(wiphy);
-          		return err;
-          	}
-
-          	wonder_wiphy = wiphy;
-          	pr_info("registered %s, mac %pM\n", wiphy_name(wiphy), mac);
-          	return 0;
-          }
-
-          static void __exit wonder_exit(void)
-          {
-          	struct wireless_dev *wdev, *tmp;
-          	struct wiphy *wiphy = wonder_wiphy;
-
-          	rtnl_lock();
-          #ifdef WONDER_WIPHY_MTX
-          	wiphy_lock(wiphy);
-          #endif
-          	list_for_each_entry_safe(wdev, tmp, &wiphy->wdev_list, list)
-          		wonder_drop_iface(wdev);
-          #ifdef WONDER_WIPHY_MTX
-          	wiphy_unlock(wiphy);
-          #endif
-          	rtnl_unlock();
-
-          	wiphy_unregister(wiphy);
-          	wiphy_free(wiphy);
-          }
-
-          module_init(wonder_init);
-          module_exit(wonder_exit);
-
-          MODULE_LICENSE("GPL");
-          MODULE_AUTHOR("Dev_DcS");
-          MODULE_DESCRIPTION("Virtual 'wonder' cfg80211 phy for Mosey / Quick Share");
-          MODULE_SOFTDEP("pre: cfg80211");
-          WONDER_EOF
+          cp "$GITHUB_WORKSPACE/mosey/Kbuild" "$GITHUB_WORKSPACE/mosey/wonder_mosey_wild.c" "$SRC/"
 
       - name: Configure Kernel (`gki_defconfig` & Kleaf Protected Exports for ${{ matrix.kernel_version }})
         shell: bash
@@ -1326,6 +989,37 @@ jobs:
             set_kconfig CONFIG_CIFS y
           fi
 
+          if [ "${{ inputs.enable_droidspaces }}" = "true" ]; then
+            set_kconfig CONFIG_PID_NS y
+            set_kconfig CONFIG_UTS_NS y
+            set_kconfig CONFIG_NET_NS y
+            set_kconfig CONFIG_IPC_NS y
+            set_kconfig CONFIG_USER_NS y
+            set_kconfig CONFIG_SYSVIPC y
+            set_kconfig CONFIG_POSIX_MQUEUE y
+            set_kconfig CONFIG_DEVTMPFS y
+            set_kconfig CONFIG_OVERLAY_FS y
+            set_kconfig CONFIG_TMPFS_POSIX_ACL y
+            set_kconfig CONFIG_TMPFS_XATTR y
+            set_kconfig CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+            set_kconfig CONFIG_NETFILTER_XT_TARGET_REJECT y
+            set_kconfig CONFIG_NETFILTER_XT_TARGET_LOG y
+            set_kconfig CONFIG_NETFILTER_XT_MATCH_RECENT y
+            set_kconfig CONFIG_IP_SET y
+            set_kconfig CONFIG_IP_SET_HASH_IP y
+            set_kconfig CONFIG_IP_SET_HASH_NET y
+            set_kconfig CONFIG_NETFILTER_XT_SET y
+            set_kconfig CONFIG_MACVLAN y
+            set_kconfig CONFIG_NF_NAT y
+            set_kconfig CONFIG_IP6_NF_NAT y
+            set_kconfig CONFIG_IP6_NF_TARGET_MASQUERADE y
+            echo "[+] DroidSpaces: PID/UTS/NET/IPC/USER ns + SysV IPC + POSIX MQ + devtmpfs + overlay + netfilter/ipset + macvlan/IPv6-NAT (GKI-ABI-safe set)"
+          fi
+
+          if [ "${{ inputs.enable_nlmon }}" = "true" ]; then
+            set_kconfig CONFIG_NLMON y
+          fi
+
           if [ "${{ inputs.enable_bpf }}" = "true" ]; then
             set_kconfig CONFIG_BPF_SYSCALL y
             set_kconfig CONFIG_BPF_JIT y
@@ -1365,7 +1059,11 @@ jobs:
             else
               BAZEL_TARGET="//common:kernel_aarch64_dist"
             fi
-            tools/bazel run --config=fast --verbose_failures "${BAZEL_TARGET}" -- --dist_dir="$GITHUB_WORKSPACE/kernel_workspace/out/dist"
+            BAZEL_CACHE=()
+            if [ "${{ inputs.use_cache }}" = "true" ]; then
+              BAZEL_CACHE=(--disk_cache="$HOME/.cache/bazel/disk")
+            fi
+            tools/bazel run --config=fast --verbose_failures "${BAZEL_CACHE[@]}" "${BAZEL_TARGET}" -- --dist_dir="$GITHUB_WORKSPACE/kernel_workspace/out/dist"
           else
             echo "[+] Building ${{ matrix.kernel_version }} with legacy build/build.sh + ccache..."
             export CCACHE_DIR="$HOME/.cache/ccache"
@@ -1375,7 +1073,7 @@ jobs:
           fi
 
       - name: Verify SUSFS made it into the build
-        if: ${{ inputs.enable_susfs == 'true' && matrix.root_variant != 'KowSU' && matrix.root_variant != 'NoRoot' }}
+        if: ${{ inputs.enable_susfs && matrix.root_variant != 'KowSU' && matrix.root_variant != 'NoRoot' }}
         shell: bash
         run: |
           cd kernel_workspace
@@ -1395,6 +1093,8 @@ jobs:
         continue-on-error: true
         working-directory: ${{ github.workspace }}/kernel_workspace
         shell: bash
+        env:
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
         run: |
           set -euo pipefail
           SRC="$GITHUB_WORKSPACE/mosey_src"
@@ -1445,6 +1145,7 @@ jobs:
 
           sv="$(find bazel-bin/common/kernel_aarch64 out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
           if [ -n "$sv" ]; then cp "$sv" "$OBJ/Module.symvers"; else echo "::warning::Mosey: no symvers, core symbols unversioned"; fi
+          : > "$OBJ/.module_tree_ready"
 
           "${mk[@]}" M="$SRC" KBUILD_MODPOST_WARN=1 modules
           ko="$SRC/wonder_mosey_wild.ko"
@@ -1559,7 +1260,7 @@ jobs:
           fi
 
           cp "$ko" "$PKG/wonder_mosey_wild.ko"
-          echo "${{ inputs.mosey_mac_addr }}" > "$PKG/mac_addr"
+          echo "$MOSEY_MAC" > "$PKG/mac_addr"
           for s in post-fs-data.sh wonder-load.sh service.sh post-mount.sh boot-completed.sh                    customize.sh uninstall.sh action.sh mosey-control.sh                    META-INF/com/google/android/update-binary; do
             [ -f "$PKG/$s" ] && chmod 0755 "$PKG/$s"
           done
@@ -1572,7 +1273,7 @@ jobs:
       - name: Upload Mosey module
         if: ${{ inputs.mosey_mode != 'disabled' && steps.mosey.outputs.built == '1' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey"
           path: |
@@ -1582,10 +1283,14 @@ jobs:
 
       - name: Package Flashable AnyKernel3 Archive & BuildInfo
         shell: bash
+        env:
+          BLOCK_MODULES: ${{ inputs.block_modules }}
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
         run: |
           cd "$GITHUB_WORKSPACE"
           git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git AnyKernel3 || \
             git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          AK3_COMMIT="$(git -C AnyKernel3 rev-parse --short HEAD 2>/dev/null || echo unknown)"
           rm -rf AnyKernel3/.git
 
           if [ -f kernel_workspace/out/dist/Image ]; then
@@ -1605,7 +1310,7 @@ jobs:
           fi
 
           KVER_FULL="${{ steps.sync-kernel.outputs.resolved_kver }}"
-          BLOCK_LIST="$(printf '%s' "${{ inputs.block_modules }}" | tr -cd 'A-Za-z0-9._,-')"
+          BLOCK_LIST="$(printf '%s' "$BLOCK_MODULES" | tr -cd 'A-Za-z0-9._,-')"
           if [ -n "$BLOCK_LIST" ]; then
             sed -i "/^write_boot;/i patch_cmdline 'kernelsu.block_modules' 'kernelsu.block_modules=$BLOCK_LIST'" AnyKernel3/anykernel.sh
             grep -q "kernelsu.block_modules=$BLOCK_LIST" AnyKernel3/anykernel.sh || { echo "::error::could not wire block_modules into anykernel.sh"; exit 1; }
@@ -1624,6 +1329,12 @@ jobs:
             esac
           fi
 
+          BUILT_CFG="$(find "$GITHUB_WORKSPACE/kernel_workspace/bazel-bin/common" "$GITHUB_WORKSPACE/kernel_workspace/out" -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          cfg_state() {
+            if [ -n "$BUILT_CFG" ] && grep -q "^CONFIG_$1=[ym]" "$BUILT_CFG"; then echo "on"; else echo "off"; fi
+          }
+          MOSEY_STATE="out-of-tree module (asked for ${{ inputs.mosey_mode }}; a built-in phy is not possible while cfg80211 is a GKI module)"
+          [ "${{ inputs.mosey_mode }}" = "disabled" ] && MOSEY_STATE="disabled"
           cat << EOF > BuildInfo.txt
           Kernel Family: ${{ matrix.kernel_version }}
           Resolved Kernel Version: ${KVER_FULL}
@@ -1634,25 +1345,26 @@ jobs:
           KPM runtime zip: ${{ inputs.bundle_kpm }}
           Root Implementation: ${{ matrix.root_variant }}
           Metamodule: ${{ inputs.metamodule }}
-          Baseband Guard (BBG): ${{ inputs.enable_bbg }} / NV guard: ${{ inputs.nv_write_guard }}
-          Networking Suite: ${{ inputs.enable_networking }}
-          Extended BPF/BTF: ${{ inputs.enable_bpf }}
-          NTSync (/dev/ntsync): ${{ inputs.enable_ntsync }}
-          DroidSpaces-OSS: ${{ inputs.enable_droidspaces }}
-          Mosey Extended Mode: ${{ inputs.mosey_mode }} (MAC: ${{ inputs.mosey_mac_addr }})
-          NLMON Capture: ${{ inputs.enable_nlmon }}
+          Baseband Guard (BBG): $(cfg_state BBG) / NV guard: $(cfg_state NV_WRITE_GUARD)
+          Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
+          Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
+          NTSync (/dev/ntsync): $(cfg_state NTSYNC)
+          DroidSpaces-OSS: $(cfg_state SYSVIPC)
+          Mosey Extended Mode: ${MOSEY_STATE} (MAC: ${MOSEY_MAC})
+          NLMON Capture: $(cfg_state NLMON)
           Module Check Bypass: ${{ inputs.allow_version_mismatch }}
+          AnyKernel3: ${AK3_COMMIT}
           EOF
 
       - name: Upload AnyKernel3 ZIP Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
           path: "*-AnyKernel3.zip"
           if-no-files-found: error
 
       - name: Upload BuildInfo & Mosey Companion Bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey-BuildInfo"
           path: |
@@ -1677,6 +1389,11 @@ jobs:
             echo "[i] ${{ matrix.root_variant }}: no manager app to fetch"
             exit 0
           fi
+          if [ "$MGR_REPO" = "LyraVoid/FinaSU" ] && compgen -G "$RUNNER_TEMP/fmgr/*.apk" > /dev/null; then
+            cp "$RUNNER_TEMP"/fmgr/*.apk managers/
+            echo "[+] manager APK(s) reused from the signature step: $(ls managers | tr '\n' ' ')"
+            exit 0
+          fi
           echo "[+] Fetching manager APK from $MGR_REPO (latest release)..."
           if gh release download --repo "$MGR_REPO" --pattern '*.apk' --dir managers 2>/dev/null; then
             echo "[+] manager APK(s): $(ls managers 2>/dev/null | tr '\n' ' ')"
@@ -1686,7 +1403,7 @@ jobs:
 
       - name: Upload Root Manager APK
         if: hashFiles('managers/*.apk') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Manager"
           path: managers/*.apk
@@ -1710,7 +1427,7 @@ jobs:
 
       - name: Upload KPM bundle
         if: ${{ inputs.bundle_kpm }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-KPM"
           path: kpm_out/*
@@ -1741,7 +1458,7 @@ jobs:
 
       - name: Upload metamodule
         if: ${{ hashFiles('metamodule_out/*') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-${{ inputs.metamodule }}"
           path: metamodule_out/*

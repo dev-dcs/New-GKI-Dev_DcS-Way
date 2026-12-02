@@ -22,9 +22,10 @@ concurrency:
 jobs:
   bundle:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout (for Keybox Autopilot + fetch script)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Fetch latest integrity tools
         env:
@@ -44,7 +45,7 @@ jobs:
           unzip -l Integrity_Tools.zip | tail -n +4 | head -n 40
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Integrity_Tools
           path: Integrity_Tools.zip

@@ -14,11 +14,16 @@ done
 "$MODDIR/scripts/keybox_sync.sh" boot >/dev/null 2>&1
 
 # periodic refresh loop (only if REFRESH_HOURS > 0)
-RH="$(cfg REFRESH_HOURS)"; [ -n "$RH" ] || RH=0
-case "$RH" in ''|*[!0-9]*) RH=0 ;; esac
-if [ "$RH" -gt 0 ]; then
-  while true; do
-    sleep $((RH*3600))
+number_or_zero() {
+  case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
+}
+
+while true; do
+  sleep 900
+  RH="$(number_or_zero "$(cfg REFRESH_HOURS)")"
+  [ "$RH" -gt 0 ] || continue
+  last="$(number_or_zero "$(cat "$DATA/.last_run" 2>/dev/null)")"
+  if [ $(( $(date '+%s') - last )) -ge $((RH * 3600)) ]; then
     "$MODDIR/scripts/keybox_sync.sh" boot >/dev/null 2>&1
-  done &
-fi
+  fi
+done &

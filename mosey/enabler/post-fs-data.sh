@@ -52,4 +52,4 @@ log -t "$LOG_TAG" "=== Mosey Enabler post-fs-data complete ==="
 # ── @Dev_DcS: load the bundled virtual 'wonder' cfg80211 phy ──
 # Fallback for devices with no native wondertap. No-op if a 'wonder' phy
 # already exists, if the module is already loaded, or if no .ko was bundled.
-sh "$MODPATH/wonder-load.sh" 2>/dev/null
+sh "$MODPATH/wonder-load.sh" 2>/dev/null &

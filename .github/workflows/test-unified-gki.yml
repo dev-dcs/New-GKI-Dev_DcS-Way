@@ -1,0 +1,343 @@
+name: "TEST - Unified GKI build (every root family in one workflow) (@Dev_DcS)"
+run-name: "TEST unified | ${{ inputs.kernel_build_version }} | ${{ inputs.gki_lts_version }} | KMI ${{ inputs.kmi_generation }} | ${{ inputs.root_variant }} | ${{ inputs.device_profile }}"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.kernel_build_version }}-${{ inputs.root_variant }}-${{ inputs.device_profile }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_build_version:
+        description: "Kernel family = the phone's stock kernel (`uname -r` 6.12.x-android16-... is android16-6.12). 'all' builds 6.1 / 6.6 / 6.12 in parallel"
+        type: choice
+        options:
+          - android16-6.12
+          - android15-6.6
+          - android14-6.1
+          - all
+        default: android16-6.12
+      gki_lts_version:
+        description: "Sublevel: 'LTS' = the branch tip, 'All' = every released sublevel on the KMI generation, or the last digits of one (e.g. 150)"
+        type: string
+        default: "LTS"
+      kmi_generation:
+        description: "KMI generation of the phone's stock kernel = the number after 'androidNN-' in `uname -r`. 'auto' = the one Google's newest release branch is on. A kernel of another generation bootloops."
+        type: string
+        default: "auto"
+      device_profile:
+        description: "pixel = Tensor phones (NV guard, Mosey, Pixel symbol list for the KMI check). xiaomi = same build without the Pixel-only parts, checked against the Xiaomi symbol list."
+        type: choice
+        options:
+          - pixel
+          - xiaomi
+        default: pixel
+      root_variant:
+        description: "Root to build in. KernelSU family, the experiment forks, the APatch family (stock kernel, optional CI prepatch) or NoRoot. The three 'All' entries build a whole group in parallel."
+        type: choice
+        options:
+          - FinaSU
+          - KernelSU-Next
+          - KernelSU
+          - SukiSU-Nova
+          - SukiSU-Ultra
+          - BakaSU
+          - ReSukiSU
+          - KowSU
+          - RKSU
+          - xxksu
+          - HyperSU
+          - FolkPatch
+          - APatch
+          - Aster
+          - NoRoot
+          - All
+          - All-Experiment
+          - All-APatch
+        default: FinaSU
+      features:
+        description: "Comma list. 'default' = susfs,bbg,nv,usb,hardening,tracerpid,prochide,hide_shell_su,net,ntsync,bpf,droidspaces,perf,mosey,nlmon,kpm,cache. Extras: cgroup,bootspoof,rekernel,integrity,mismatch,prepatch. Drop one with a minus, e.g. 'default,-mosey,rekernel'."
+        type: string
+        default: "default"
+      kernel_name:
+        description: "Custom kernel name for uname (e.g. Dev_DcS). Letters/digits/._- only. Blank = stock."
+        type: string
+        default: ""
+      page_size:
+        description: "ARM64 page size - keep 4k unless the phone runs 16KB pages (check: getconf PAGE_SIZE). Wrong value won't boot."
+        type: choice
+        options:
+          - 4k
+          - 16k
+        default: 4k
+      susfs_ref:
+        description: "SUSFS commit/tag/branch to pin before patching (blank = pinned default / branch tip). The exact commit used is written into BuildInfo."
+        type: string
+        default: ""
+      block_modules:
+        description: "Vendor modules to keep from loading at boot, comma-separated. Baked into the boot cmdline as kernelsu.block_modules= when the zip flashes."
+        type: string
+        default: ""
+      metamodule:
+        description: "Mount metamodule to prep the kernel for; its zip is fetched as a side artifact. 'none' skips both."
+        type: choice
+        options:
+          - NoMount
+          - ZeroMount
+          - Mountify
+          - Hybrid
+          - Magic-Mount-rs
+          - none
+        default: NoMount
+      security_patches:
+        description: "monthly = latest tagged GKI/LTS; latest-cve = also apply post-release stable fixes on top (may skip on conflict); none = base as pinned"
+        type: choice
+        options:
+          - monthly
+          - latest-cve
+          - none
+        default: monthly
+      zram_algo:
+        description: "ZRAM default compressor"
+        type: choice
+        options:
+          - lz4
+          - zstd
+        default: lz4
+      mosey_mac_addr:
+        description: "Locally administered MAC for the Mosey wonder phy"
+        type: string
+        default: "6a:b0:5d:c7:27:3d"
+      hide_kpm:
+        description: "APatch family + 'prepatch' feature only: which hide KPM to embed in slot #2"
+        type: choice
+        options:
+          - xechide
+          - hide_env
+          - none
+        default: xechide
+      superkey:
+        description: "APatch family + 'prepatch' feature only: SuperKey to bake in. Prefer the APATCH_SUPERKEY repository secret; this input is read from the event payload and masked."
+        type: string
+        default: ""
+
+jobs:
+  plan:
+    name: "Resolve kernel, root and feature matrix"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      features: ${{ steps.plan.outputs.features }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Build the matrix
+        id: plan
+        env:
+          KERNEL_BUILD_VERSION: ${{ inputs.kernel_build_version }}
+          REQ_LTS: ${{ inputs.gki_lts_version }}
+          REQ_KMI: ${{ inputs.kmi_generation }}
+          ROOT_VARIANT: ${{ inputs.root_variant }}
+          PROFILE: ${{ inputs.device_profile }}
+          FEATURES_INPUT: ${{ inputs.features }}
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
+        run: python3 .github/scripts/unified/plan.py
+
+  build:
+    name: "Build ${{ matrix.kernel_version }} (${{ matrix.lts_version }} | KMI ${{ matrix.kmi_generation }} | ${{ matrix.root_variant }})"
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      KERNEL_VERSION: ${{ matrix.kernel_version }}
+      KVER_SHORT: ${{ matrix.kver }}
+      SUSFS_BRANCH: ${{ matrix.susfs_branch }}
+      MANIFEST_BRANCH: ${{ matrix.manifest_branch }}
+      GKI_BRANCH: ${{ matrix.gki_branch }}
+      LTS_VERSION: ${{ matrix.lts_version }}
+      FOLLOW_TIP: ${{ matrix.follow_tip }}
+      WANT_KMI_GENERATION: ${{ matrix.kmi_generation }}
+      KMI_REF_BRANCH: ${{ matrix.kmi_ref_branch }}
+      KMI_REF_EXACT: ${{ matrix.kmi_ref_exact }}
+      ROOT_VARIANT: ${{ matrix.root_variant }}
+      FEATURES: ${{ matrix.features }}
+      PROFILE: ${{ inputs.device_profile }}
+      SYMBOL_LIST: ${{ inputs.device_profile }}
+      PAGE_SIZE: ${{ inputs.page_size }}
+      ZRAM_ALGO: ${{ inputs.zram_algo }}
+      METAMODULE: ${{ inputs.metamodule }}
+      SECURITY_PATCHES: ${{ inputs.security_patches }}
+      KERNEL_NAME: ${{ inputs.kernel_name }}
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      BLOCK_MODULES: ${{ inputs.block_modules }}
+      MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
+      MOSEY_SHIM_BASE: ${{ vars.MOSEY_SHIM_BASE }}
+      HIDE_KPM: ${{ inputs.hide_kpm }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Free disk space and install build tools
+        run: bash .github/scripts/unified/runner-setup.sh
+
+      - name: Restore build cache
+        if: ${{ contains(matrix.features, ',cache,') }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/bazel
+            ~/.cache/ccache
+          key: unified-gki-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            unified-gki-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-
+            unified-gki-${{ matrix.kernel_version }}-
+
+      - name: Sync Google GKI kernel manifest (${{ matrix.manifest_branch }})
+        id: sync-kernel
+        run: bash .github/scripts/unified/sync.sh
+
+      - name: Fetch WildKernels patches and SUSFS (${{ matrix.susfs_branch }})
+        run: bash .github/scripts/unified/sources.sh
+
+      - name: Integrate root implementation (${{ matrix.root_variant }})
+        run: bash .github/scripts/unified/root.sh
+
+      - name: Apply SUSFS, guards and feature patches
+        run: bash .github/scripts/unified/patches.sh
+
+      - name: Configure kernel
+        run: bash .github/scripts/unified/configure.sh
+
+      - name: Compile kernel (Kleaf / Bazel)
+        run: bash .github/scripts/unified/compile.sh
+
+      - name: KMI check against Google's own build
+        run: bash .github/scripts/unified/kmi-check.sh
+
+      - name: Verify the build carries what was asked for
+        run: bash .github/scripts/unified/verify.sh
+
+      - name: Build and package the Mosey wonder module
+        id: mosey
+        if: ${{ contains(matrix.features, ',mosey,') }}
+        continue-on-error: true
+        run: bash .github/scripts/unified/mosey.sh
+
+      - name: Upload Mosey module
+        if: ${{ steps.mosey.outputs.built == '1' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey"
+          path: |
+            *-Mosey-enabler.zip
+            *-Mosey-wonder.zip
+          if-no-files-found: ignore
+
+      - name: Package AnyKernel3 zip and BuildInfo
+        run: bash .github/scripts/unified/package.sh
+
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-AnyKernel3"
+          path: "*-AnyKernel3.zip"
+          if-no-files-found: error
+
+      - name: Upload BuildInfo
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-BuildInfo"
+          path: BuildInfo.txt
+
+      - name: Fetch manager APK, KPM runtime and metamodule
+        run: bash .github/scripts/unified/companions.sh
+
+      - name: Upload root manager APK
+        if: ${{ hashFiles('managers/*.apk') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Manager"
+          path: managers/*.apk
+
+      - name: Upload KPM bundle
+        if: ${{ hashFiles('kpm_out/*') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-KPM"
+          path: kpm_out/*
+
+      - name: Upload metamodule
+        if: ${{ hashFiles('metamodule_out/*') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-${{ inputs.metamodule }}"
+          path: metamodule_out/*
+
+      - name: Build Re-Kernel module (out-of-tree, experimental)
+        if: ${{ contains(matrix.features, ',rekernel,') }}
+        run: bash .github/scripts/unified/rekernel.sh
+
+      - name: Upload Re-Kernel module
+        if: ${{ contains(matrix.features, ',rekernel,') && hashFiles('Re-Kernel-*-DevDcS.zip') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Re-Kernel"
+          path: Re-Kernel-*-DevDcS.zip
+
+      - name: Setup Zig (XEChide KPM only)
+        if: ${{ contains(matrix.features, ',prepatch,') && inputs.hide_kpm == 'xechide' }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: KernelPatch CI prepatch with embedded KPMs (APatch family)
+        if: ${{ contains(matrix.features, ',prepatch,') }}
+        env:
+          APATCH_SUPERKEY: ${{ secrets.APATCH_SUPERKEY }}
+        run: bash .github/scripts/unified/folkpatch.sh
+
+      - name: Upload prepatched kernel
+        if: ${{ contains(matrix.features, ',prepatch,') && hashFiles('*-prepatched-AnyKernel3.zip') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-prepatched"
+          path: |
+            *-prepatched-AnyKernel3.zip
+            FolkPatch-prepatched.txt
+            folkpatch_companions/*
+
+  integrity-bundle:
+    name: "Integrity Tools bundle (once per run)"
+    needs: plan
+    if: ${{ contains(needs.plan.outputs.features, ',integrity,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Fetch and bundle Integrity Tools
+        run: |
+          bash scripts/fetch_integrity_tools.sh "$GITHUB_WORKSPACE/Integrity_Tools" "$GITHUB_WORKSPACE"
+          zip -rqX Integrity_Tools.zip Integrity_Tools
+
+      - name: Upload Integrity_Tools.zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: Integrity_Tools
+          path: Integrity_Tools.zip
+          if-no-files-found: error
