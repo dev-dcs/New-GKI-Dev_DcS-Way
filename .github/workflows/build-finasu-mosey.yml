@@ -1443,6 +1443,25 @@ jobs:
           [ -n "$obj" ] || { echo "::error::config claims susfs but no susfs object exists in the output tree - something's lying"; exit 1; }
           echo "[+] susfs verified in the walls: CONFIG_KSU_SUSFS=y and $(basename "$obj") on disk"
 
+      - name: Verify NFQUEUE, conntrack & connmark made it into the build
+        shell: bash
+        run: |
+          cd kernel_workspace
+          cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify netfilter support"; exit 1; }
+          missing=""
+          for opt in NETFILTER_XT_TARGET_NFQUEUE NETFILTER_NETLINK_QUEUE \
+                     NF_CONNTRACK NETFILTER_XT_MATCH_CONNTRACK \
+                     NF_CONNTRACK_MARK NETFILTER_XT_CONNMARK \
+                     NETFILTER_XT_TARGET_CONNMARK NETFILTER_XT_MATCH_CONNMARK; do
+            grep -q "^CONFIG_${opt}=y" "$cfg" || missing="$missing CONFIG_${opt}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::not built into this kernel:$missing - NFQUEUE / conntrack / connmark rules would fail on the phone"
+            exit 1
+          fi
+          echo "[+] netfilter verified: NFQUEUE, conntrack and connmark are built in"
+
       - name: Build & Package Mosey wonder KSU Module (out-of-tree `.ko`)
         id: mosey
 
