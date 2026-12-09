@@ -1650,7 +1650,7 @@ jobs:
       - name: Upload Mosey module
         if: ${{ steps.mosey.outputs.built == '1' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey"
           path: |
@@ -1780,14 +1780,14 @@ jobs:
           EOF
 
       - name: Upload AnyKernel3 ZIP Artifact
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
           path: "*-AnyKernel3.zip"
           if-no-files-found: error
 
       - name: Upload BuildInfo & Mosey Companion Bundle
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey-BuildInfo"
           path: |
@@ -1827,7 +1827,7 @@ jobs:
 
       - name: Upload Root Manager APK
         if: hashFiles('managers/*.apk') != ''
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Manager"
           path: managers/*.apk
@@ -1851,7 +1851,7 @@ jobs:
 
       - name: Upload KPM bundle
         if: ${{ inputs.bundle_kpm }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-KPM"
           path: kpm_out/*
@@ -1881,7 +1881,7 @@ jobs:
 
       - name: Upload metamodule
         if: ${{ hashFiles('metamodule_out/*') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-${{ inputs.metamodule }}"
           path: metamodule_out/*
@@ -1943,7 +1943,7 @@ jobs:
 
       - name: Upload Re-Kernel module
         if: ${{ inputs.enable_rekernel && hashFiles('Re-Kernel-*-DevDcS.zip') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Re-Kernel"
           path: Re-Kernel-*-DevDcS.zip
@@ -1973,7 +1973,7 @@ jobs:
 
       - name: Upload Integrity_Tools.zip
         if: ${{ inputs.integrity_bundle && hashFiles('Integrity_Tools.zip') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: Integrity_Tools
           path: Integrity_Tools.zip

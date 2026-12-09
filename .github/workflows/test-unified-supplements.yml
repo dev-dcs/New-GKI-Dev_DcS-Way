@@ -110,7 +110,7 @@ jobs:
           echo "----- MANIFEST -----"; cat Supplements/MANIFEST.txt
 
       - name: Upload bundle
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: ${{ inputs.bundle == 'integrity-only' && 'Integrity_Tools' || 'Supplements' }}
           path: ${{ steps.zip.outputs.zip }}
@@ -118,14 +118,14 @@ jobs:
 
       - name: Upload Manager APK
         if: ${{ hashFiles('Supplements/Manager/*.apk') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: FinaSU-Manager
           path: Supplements/Manager/*.apk
 
       - name: Upload NoMount module
         if: ${{ hashFiles('Supplements/NoMount/*.zip') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: NoMount
           path: Supplements/NoMount/*.zip

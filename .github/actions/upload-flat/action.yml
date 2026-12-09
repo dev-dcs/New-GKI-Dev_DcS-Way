@@ -1,0 +1,82 @@
+name: "Upload build outputs without the extra zip (@Dev_DcS)"
+description: "Uploads every file as its own artifact, so a flashable zip downloads as that zip. More than six files stay together as one zipped artifact."
+
+inputs:
+  name:
+    description: "Artifact name; each uploaded file is named after it"
+    required: true
+  path:
+    description: "Files, folders or globs, one per line"
+    required: true
+  if-no-files-found:
+    description: "warn, error or ignore"
+    required: false
+    default: warn
+
+runs:
+  using: composite
+  steps:
+    - name: Sort out what to upload
+      id: plan
+      shell: bash
+      env:
+        ARTIFACT_NAME: ${{ inputs.name }}
+        ARTIFACT_PATHS: ${{ inputs.path }}
+        IF_NO_FILES_FOUND: ${{ inputs.if-no-files-found }}
+      run: python3 "$GITHUB_ACTION_PATH/plan.py"
+
+    - name: Upload file 1
+      if: ${{ steps.plan.outputs.file1 != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ steps.plan.outputs.file1 }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload file 2
+      if: ${{ steps.plan.outputs.file2 != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ steps.plan.outputs.file2 }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload file 3
+      if: ${{ steps.plan.outputs.file3 != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ steps.plan.outputs.file3 }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload file 4
+      if: ${{ steps.plan.outputs.file4 != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ steps.plan.outputs.file4 }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload file 5
+      if: ${{ steps.plan.outputs.file5 != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ steps.plan.outputs.file5 }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload file 6
+      if: ${{ steps.plan.outputs.file6 != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ steps.plan.outputs.file6 }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload as one zipped artifact
+      if: ${{ steps.plan.outputs.bundle == 'true' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: ${{ inputs.if-no-files-found }}

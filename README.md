@@ -36,6 +36,11 @@ recover. (Pixel 8 and 11 owners: congratulations, you're the QA team now. :P)
   build_folkpatch** — per-root families.
 - **build-finasu-xiaomi.yml** — FinaSU for Xiaomi targets.
 - **build-integrity-tools / build-supplements** — companion tools and modules.
+- **release-builds.yml** — run it by hand to publish builds as a GitHub Release.
+  With no inputs it takes the newest good run of every build workflow, puts each
+  file up on its own (plus `SHA256SUMS.txt`) under a new `builds-YYYYMMDD-HHMM`
+  tag. Give it a `run_id` for one run only, a `workflows` list to narrow it, or
+  an existing `tag` to add the files to that release.
 - **test-unified-gki / test-unified-initboot / test-unified-supplements** — trial
   run of one workflow per job type instead of one per root family.
   `test-unified-gki` covers every root variant, the experiment forks, the APatch
@@ -63,9 +68,12 @@ recover. (Pixel 8 and 11 owners: congratulations, you're the QA team now. :P)
 
 ## Output
 
-GitHub wraps artifacts in an outer `.zip` — unzip once, then flash the inner zip
-**as-is**. (A zip inside a zip, yes. No, I can't make GitHub stop — we've all
-quietly made peace with it.)
+Every file is its own artifact now: tap it and you get the file itself, so a
+flashable zip downloads as that zip, ready to flash **as-is**. (The zip inside a
+zip is gone. It took GitHub long enough.) Files are named after their artifact,
+so two kernels in one run never clash. A step that produces more than six files
+still ships them as one zipped artifact. The shared step lives in
+`.github/actions/upload-flat`.
 
 - `*-AnyKernel3.zip` — the kernel (recovery / AnyKernel3).
 - `*-Mosey-enabler.zip` — Quick Share AirDrop module.

@@ -252,14 +252,14 @@ jobs:
 
       - name: Upload KPM bundle
         if: ${{ inputs.bundle_kpm }}
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ inputs.device_codename }}-${{ inputs.magisk_fork }}-KPM"
           path: kpm_out/*
           if-no-files-found: ignore
 
       - name: Upload patched init_boot
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ inputs.device_codename }}-${{ inputs.android_gen }}-${{ inputs.magisk_fork }}-init_boot"
           path: |
@@ -267,7 +267,7 @@ jobs:
             FLASH-README.txt
 
       - name: Upload matching manager APK
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-flat
         with:
           name: "${{ inputs.device_codename }}-${{ inputs.magisk_fork }}-Manager"
           path: ${{ steps.fetch-magisk.outputs.apk_path }}
