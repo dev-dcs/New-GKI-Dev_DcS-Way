@@ -17,6 +17,19 @@ if susfs_driver; then
   echo "[+] susfs verified in the walls: CONFIG_KSU_SUSFS=y and $(basename "$obj") on disk"
 fi
 
+missing=""
+for opt in NETFILTER_XT_TARGET_NFQUEUE NETFILTER_NETLINK_QUEUE \
+           NF_CONNTRACK NETFILTER_XT_MATCH_CONNTRACK \
+           NF_CONNTRACK_MARK NETFILTER_XT_CONNMARK \
+           NETFILTER_XT_TARGET_CONNMARK NETFILTER_XT_MATCH_CONNMARK; do
+  grep -q "^CONFIG_${opt}=y" "$cfg" || missing="$missing CONFIG_${opt}"
+done
+if [ -n "$missing" ]; then
+  echo "::error::not built into this kernel:$missing - NFQUEUE / conntrack / connmark rules would fail on the phone"
+  exit 1
+fi
+echo "[+] netfilter verified: NFQUEUE, conntrack and connmark are built in"
+
 for pair in bbg:BBG nv:NV_WRITE_GUARD ntsync:NTSYNC net:TCP_CONG_BBR nlmon:NLMON hide_shell_su:SELINUX_HIDE_SHELL_SU_TRANS droidspaces:SYSVIPC bpf:DEBUG_INFO_BTF bootspoof:DEVDCS_BOOTSTATE_SPOOF; do
   if has "${pair%%:*}" && ! grep -q "^CONFIG_${pair##*:}=[ym]" "$cfg"; then
     echo "::warning::feature '${pair%%:*}' was asked for but CONFIG_${pair##*:} is not in the built .config"

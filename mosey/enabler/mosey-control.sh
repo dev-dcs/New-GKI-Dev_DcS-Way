@@ -9,6 +9,7 @@ SERVER_LOG="$STATE_DIR/server.log"
 SHIM_PKG="dev.bluehouse.moseybridgeshim"
 SHIM_COMPONENT="$SHIM_PKG/.MoseyShimService"
 SHIM_PAYLOAD="$MODPATH/payload/MoseyBridgeShim.apk"
+SHIM_BASE_APK="$MODPATH/system_ext/priv-app/MoseyBridgeShim/MoseyBridgeShim.apk"
 BASE_SHIM_VERSION=29
 UPDATED_SHIM_VERSION=30
 SESSION_FILE="$STATE_DIR/install-session.id"
@@ -149,6 +150,10 @@ check_shim() {
 check_lowi() {
     [ "$(getprop init.svc.lowi-server)" = "running" ] \
         && pidof lowi-server >/dev/null 2>&1
+}
+
+has_lowi() {
+    [ -x /vendor/bin/lowi-server ] || pidof lowi-server >/dev/null 2>&1
 }
 
 clear_mosey_ipv6_rules() {
@@ -305,6 +310,12 @@ prepare_radio_dependencies() {
         return 1
     }
 
+    if ! has_lowi; then
+        persist_mosey_country_code || return 1
+        log_msg "[+] Radio dependencies ready: LOWI=absent (no Qualcomm radio) country=$MOSEY_COUNTRY_CODE mode=$MOSEY_COUNTRY_MODE"
+        return 0
+    fi
+
     if ! check_lowi; then
         log_msg "[*] Starting Qualcomm LOWI dependency"
         start lowi-server >/dev/null 2>&1 || setprop ctl.start lowi-server
@@ -447,8 +458,24 @@ package_user_installed() {
         | grep -q 'User 0:.*installed=true'
 }
 
+pms_ready() {
+    cmd package path android >/dev/null 2>&1
+}
+
+pms_knows_shim() {
+    dumpsys package "$SHIM_PKG" 2>/dev/null | grep -q "Package \[$SHIM_PKG\]"
+}
+
 restore_system_package() {
     local TRY OUTPUT
+    if pms_ready && ! pms_knows_shim; then
+        if [ -s "$SHIM_BASE_APK" ]; then
+            log_msg "[x] $SHIM_PKG is in the module but PMS never scanned it; reboot once so the priv-app is picked up"
+        else
+            log_msg "[x] $SHIM_PKG is not on this device: this module was built without the shim APK ($SHIM_BASE_APK is missing; MOSEY_SHIM_BASE was not set for the build)"
+        fi
+        return 1
+    fi
     for TRY in $(seq 1 60); do
         OUTPUT=$(pm install-existing --user 0 --wait "$SHIM_PKG" 2>&1)
         local RC=$?

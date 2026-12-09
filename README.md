@@ -69,6 +69,11 @@ quietly made peace with it.)
 
 - `*-AnyKernel3.zip` — the kernel (recovery / AnyKernel3).
 - `*-Mosey-enabler.zip` — Quick Share AirDrop module.
+  The shim APKs are not kept in this repo. Host `MoseyBridgeShim-privapp.apk` and
+  `MoseyBridgeShim-payload.apk` somewhere you control (a Release here works) and
+  set the repository variable `MOSEY_SHIM_BASE` to that folder URL. Without it
+  the build only warns and the module ships without the shim, so AirDrop cannot
+  start.
 - `*-Manager` — the root manager APK for the root you built.
 - `*-NoMount` — NoMount module, version-matched to the kernel.
 
