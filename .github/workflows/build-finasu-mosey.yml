@@ -108,7 +108,7 @@ on:
         type: boolean
         default: true
       enable_wifi_adapters:
-        description: "External USB Wi-Fi adapters + monitor mode: builds the common mainline USB Wi-Fi drivers (Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb, Atheros ath9k_htc/carl9170, MediaTek mt7601u/mt76x2u, zd1211rw) + cfg80211/mac80211 as modules. KMI-safe (append-only). The .ko ship in the BuildInfo bundle with a load script - stock Android does not load them."
+        description: "External USB Wi-Fi adapters + monitor mode: builds the common mainline USB Wi-Fi drivers (Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb, Atheros ath9k_htc/carl9170, MediaTek mt7601u/mt76x2u, zd1211rw) + cfg80211/mac80211 built-in (NetHunter style). Plug the adapter and use iw/airmon-ng - no modules to load. Default off; boot-test (moves the Wi-Fi stack into the Image)."
         type: boolean
         default: false
       enable_bootstate_spoof:
@@ -1230,29 +1230,36 @@ jobs:
           fi
 
           if [ "${{ inputs.enable_wifi_adapters }}" = "true" ]; then
-            set_kconfig CONFIG_CFG80211 m
+            set_kconfig CONFIG_WLAN y
+            set_kconfig CONFIG_CFG80211 y
             set_kconfig CONFIG_CFG80211_WEXT y
-            set_kconfig CONFIG_MAC80211 m
-            set_kconfig CONFIG_RTL8187 m
-            set_kconfig CONFIG_RTL8XXXU m
+            set_kconfig CONFIG_MAC80211 y
+            set_kconfig CONFIG_WLAN_VENDOR_REALTEK y
+            set_kconfig CONFIG_RTL8187 y
+            set_kconfig CONFIG_RTL8XXXU y
             set_kconfig CONFIG_RTL8XXXU_UNTESTED y
-            set_kconfig CONFIG_RT2X00 m
-            set_kconfig CONFIG_RT2500USB m
-            set_kconfig CONFIG_RT73USB m
-            set_kconfig CONFIG_RT2800USB m
+            set_kconfig CONFIG_WLAN_VENDOR_RALINK y
+            set_kconfig CONFIG_RT2X00 y
+            set_kconfig CONFIG_RT2500USB y
+            set_kconfig CONFIG_RT73USB y
+            set_kconfig CONFIG_RT2800USB y
             set_kconfig CONFIG_RT2800USB_RT33XX y
             set_kconfig CONFIG_RT2800USB_RT35XX y
             set_kconfig CONFIG_RT2800USB_RT3573 y
             set_kconfig CONFIG_RT2800USB_RT53XX y
             set_kconfig CONFIG_RT2800USB_RT55XX y
             set_kconfig CONFIG_RT2800USB_UNKNOWN y
-            set_kconfig CONFIG_ATH9K_HTC m
-            set_kconfig CONFIG_CARL9170 m
-            set_kconfig CONFIG_MT7601U m
-            set_kconfig CONFIG_MT76x0U m
-            set_kconfig CONFIG_MT76x2U m
-            set_kconfig CONFIG_ZD1211RW m
-            echo "[+] External USB Wi-Fi + monitor mode: common mainline adapters as modules (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on cfg80211/mac80211 - KMI-safe, append-only. The .ko are collected into the BuildInfo bundle; stock Android won't load them, use the bundled load script."
+            set_kconfig CONFIG_WLAN_VENDOR_ATH y
+            set_kconfig CONFIG_ATH_CARDS y
+            set_kconfig CONFIG_ATH9K_HTC y
+            set_kconfig CONFIG_CARL9170 y
+            set_kconfig CONFIG_WLAN_VENDOR_MEDIATEK y
+            set_kconfig CONFIG_MT7601U y
+            set_kconfig CONFIG_MT76x0U y
+            set_kconfig CONFIG_MT76x2U y
+            set_kconfig CONFIG_WLAN_VENDOR_ZYDAS y
+            set_kconfig CONFIG_ZD1211RW y
+            echo "[+] External USB Wi-Fi + monitor mode built IN (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on a built-in cfg80211/mac80211 - the NetHunter approach, no modules to load. Plug the adapter and use iw/airmon-ng. cfg80211/mac80211 move into the Image; the post-build KMI check still gates any CRC shift."
           fi
 
           set_kconfig CONFIG_WIREGUARD y
@@ -1810,44 +1817,6 @@ jobs:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
           path: AnyKernel3/*
           if-no-files-found: error
-
-      - name: Collect Wi-Fi adapter modules
-        if: ${{ inputs.enable_wifi_adapters == true }}
-        shell: bash
-        run: |
-          cd "$GITHUB_WORKSPACE"
-          OUT="wifi_modules"; rm -rf "$OUT"; mkdir -p "$OUT"
-          WANT='cfg80211|mac80211|rtl8187|rtl8xxxu|rt2x00|rt2800|rt2500usb|rt73usb|ath9k_htc|ath9k_common|ath9k_hw|/ath\.ko$|carl9170|mt7601u|mt76|zd1211rw'
-          n=0
-          while IFS= read -r ko; do cp -f "$ko" "$OUT/" && n=$((n+1)); done < <(find -L kernel_workspace/bazel-bin kernel_workspace/out -type f -name '*.ko' 2>/dev/null | grep -Ei "$WANT" || true)
-          if [ "$n" -eq 0 ]; then
-            echo "::warning::enable_wifi_adapters was ON but no Wi-Fi .ko were found in the build tree. The configs are set (=m), but Kleaf may not copy out-of-GKI-list modules into dist - they then need adding to the module outs list. Tell me and I'll wire the collection to the exact output path."
-            exit 0
-          fi
-          vermagic="$(modinfo "$OUT"/cfg80211.ko 2>/dev/null | awk '/^vermagic:/{print $2}')"
-          { echo '#!/system/bin/sh'
-            echo '# @Dev_DcS - load external Wi-Fi adapter modules as root'
-            echo 'cd "$(dirname "$0")" || exit 1'
-            echo 'insmod cfg80211.ko 2>/dev/null; insmod mac80211.ko 2>/dev/null'
-            echo 'for p in 1 2 3 4; do for ko in *.ko; do insmod "$ko" 2>/dev/null; done; done'
-            echo 'echo "loaded - plug the adapter, then: iw dev ; iw phy phy0 interface add mon0 type monitor ; ip link set mon0 up"'
-          } > "$OUT/load-wifi.sh"
-          { echo "External USB Wi-Fi adapter modules for this exact kernel."
-            echo "vermagic: ${vermagic:-see modinfo} (they load ONLY on the kernel they were built with)"
-            echo "Covers: Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb RT30xx-RT55xx, Atheros ath9k_htc + carl9170, MediaTek mt7601u/mt76x2u, zd1211rw."
-            echo "Out-of-tree (not here): Realtek 8812au/8814au/8821cu (Alfa AC) - ask to add those separately."
-            echo "Load: push this folder to the phone, then  su -c 'sh load-wifi.sh'"
-            echo "Signed: @Dev_DcS"
-          } > "$OUT/README.txt"
-          echo "[+] collected $n Wi-Fi .ko (vermagic ${vermagic:-?})"
-
-      - name: Upload Wi-Fi adapter modules
-        if: ${{ inputs.enable_wifi_adapters == true }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-wifi-modules"
-          path: wifi_modules/*
-          if-no-files-found: ignore
 
       - name: Upload BuildInfo & Mosey Companion Bundle
         uses: actions/upload-artifact@v7
