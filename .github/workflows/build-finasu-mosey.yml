@@ -664,10 +664,6 @@ jobs:
           rm -rf "$ROOT_DIR"
           if [ "$VARIANT" = "FinaSU" ]; then
             V_FINASU="$GITHUB_WORKSPACE/sources/finasu/kernel"
-            # Track the newest FinaSU release automatically: resolve the latest
-            # stable tag at build time so a new release (v2.0.4, ...) ships with
-            # no workflow edit. Full clone (not --depth=1) - Kbuild derives
-            # KSU_VERSION from git history, which a shallow checkout gets wrong.
             FINASU_REF="$(gh api repos/LyraVoid/FinaSU/releases/latest --jq .tag_name 2>/dev/null || true)"
             [ -n "$FINASU_REF" ] || FINASU_REF="$(git ls-remote --tags --refs --sort=-v:refname "$ROOT_REPO" 'v*' 2>/dev/null | head -n1 | sed 's#.*/##')"
             if [ -n "$FINASU_REF" ] && git clone "$ROOT_REPO" "$ROOT_DIR"; then
@@ -1660,10 +1656,7 @@ jobs:
 
           ui_print() { echo "$1"; }
 
-          # read by util_functions.sh's install_module
-          # shellcheck disable=SC2034
           OUTFD=$2
-          # shellcheck disable=SC2034
           ZIPFILE=$3
 
           mount /data 2>/dev/null
@@ -1722,13 +1715,6 @@ jobs:
 
           KMI_TAG="${{ steps.sync-kernel.outputs.kmi_tag }}"
           cat > AnyKernel3/tools/kmi-guard.sh <<'GUARD_EOF'
-          # KMI / page-size guard, sourced by anykernel.sh right after ak3-core.sh.
-          #
-          # The kernel running right now is the one this phone's vendor modules
-          # match. If this Image is another KMI generation (the "android16-6" in
-          # uname -r) or another page size, those modules will not load and the
-          # phone loops at boot - so say so and stop while nothing is written yet.
-          #   -- @Dev_DcS
           zip_kmi="@KMI@"
           zip_page="@PAGE@"
 
@@ -1775,11 +1761,6 @@ jobs:
             echo "[+] block list for the boot police: $BLOCK_LIST"
           fi
 
-          # No inner zip here on purpose. upload-artifact always wraps whatever
-          # it uploads in its own <name>.zip, so uploading a pre-made
-          # *-AnyKernel3.zip gives you a zip inside a zip. The upload step below
-          # ships the AnyKernel3/ contents instead, so GitHub's wrapper IS the
-          # flashable zip - download it and flash it directly, no unzip.
 
           SUSFS_STATE="on"
           case "${{ matrix.root_variant }}" in
@@ -1864,7 +1845,6 @@ jobs:
 
           vermagic="$(modinfo "$OUT"/cfg80211.ko 2>/dev/null | awk '/^vermagic:/{print $2}')"
           { echo '#!/system/bin/sh'
-            echo '# @Dev_DcS - load external Wi-Fi adapter modules + bundled firmware as root'
             echo 'cd "$(dirname "$0")" || exit 1'
             echo 'if [ -d firmware ]; then'
             echo '  mkdir -p /data/vendor/firmware'
