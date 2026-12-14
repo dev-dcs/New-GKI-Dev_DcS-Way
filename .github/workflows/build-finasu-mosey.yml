@@ -12,14 +12,13 @@ on:
   workflow_dispatch:
     inputs:
       kernel_build_version:
-        description: "Kernel family = the phone's stock kernel (`uname -r` 6.12.x-android16-... is android16-6.12, 6.6.x-android15-... is android15-6.6). 'all' builds 6.1 / 6.6 / 6.12 in parallel"
+        description: "Kernel family = the phone's stock kernel (`uname -r` 6.6.x-android15-... is android15-6.6, 6.1.x-android14-... is android14-6.1). 'all' builds 6.1 / 6.6 in parallel"
         type: choice
         options:
-          - android16-6.12
           - android15-6.6
           - android14-6.1
           - all
-        default: android16-6.12
+        default: android15-6.6
       gki_lts_version:
         description: "Sublevel: 'All' builds every released sublevel on the family's KMI generation, 'LTS' just the branch tip, or the last digits of a specific one (e.g. 150)"
         type: string
@@ -108,7 +107,7 @@ on:
         type: boolean
         default: true
       enable_wifi_adapters:
-        description: "External USB Wi-Fi adapters + monitor mode: builds the common mainline USB Wi-Fi drivers (Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb, Atheros ath9k_htc/carl9170, MediaTek mt7601u/mt76x2u, zd1211rw) + cfg80211/mac80211 built-in (NetHunter style). Plug the adapter and use iw/airmon-ng - no modules to load. Default off; boot-test (moves the Wi-Fi stack into the Image)."
+        description: "External USB Wi-Fi adapters + monitor mode: builds the common mainline USB Wi-Fi drivers (Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb, Atheros ath9k_htc/carl9170, MediaTek mt7601u/mt76x2u, zd1211rw) + cfg80211/mac80211 as modules, declared in the GKI module list. KMI-safe. The .ko ship in a separate wifi-modules artifact with a load script; stock Android won't load them. Default off."
         type: boolean
         default: false
       enable_bootstate_spoof:
@@ -212,7 +211,6 @@ jobs:
           all_families = [
               {"kernel_version": "android14-6.1",  "kver": "6.1",  "susfs_branch": "gki-android14-6.1",  "cache_type": "bazel", "build_tool": "bazel"},
               {"kernel_version": "android15-6.6",  "kver": "6.6",  "susfs_branch": "gki-android15-6.6",  "cache_type": "bazel", "build_tool": "bazel"},
-              {"kernel_version": "android16-6.12", "kver": "6.12", "susfs_branch": "gki-android16-6.12", "cache_type": "bazel", "build_tool": "bazel"},
           ]
 
           selected = all_families if req_family == "all" else [f for f in all_families if f["kernel_version"] == req_family]
@@ -1231,18 +1229,18 @@ jobs:
 
           if [ "${{ inputs.enable_wifi_adapters }}" = "true" ]; then
             set_kconfig CONFIG_WLAN y
-            set_kconfig CONFIG_CFG80211 y
+            set_kconfig CONFIG_CFG80211 m
             set_kconfig CONFIG_CFG80211_WEXT y
-            set_kconfig CONFIG_MAC80211 y
+            set_kconfig CONFIG_MAC80211 m
             set_kconfig CONFIG_WLAN_VENDOR_REALTEK y
-            set_kconfig CONFIG_RTL8187 y
-            set_kconfig CONFIG_RTL8XXXU y
+            set_kconfig CONFIG_RTL8187 m
+            set_kconfig CONFIG_RTL8XXXU m
             set_kconfig CONFIG_RTL8XXXU_UNTESTED y
             set_kconfig CONFIG_WLAN_VENDOR_RALINK y
-            set_kconfig CONFIG_RT2X00 y
-            set_kconfig CONFIG_RT2500USB y
-            set_kconfig CONFIG_RT73USB y
-            set_kconfig CONFIG_RT2800USB y
+            set_kconfig CONFIG_RT2X00 m
+            set_kconfig CONFIG_RT2500USB m
+            set_kconfig CONFIG_RT73USB m
+            set_kconfig CONFIG_RT2800USB m
             set_kconfig CONFIG_RT2800USB_RT33XX y
             set_kconfig CONFIG_RT2800USB_RT35XX y
             set_kconfig CONFIG_RT2800USB_RT3573 y
@@ -1250,16 +1248,16 @@ jobs:
             set_kconfig CONFIG_RT2800USB_RT55XX y
             set_kconfig CONFIG_RT2800USB_UNKNOWN y
             set_kconfig CONFIG_WLAN_VENDOR_ATH y
-            set_kconfig CONFIG_ATH_CARDS y
-            set_kconfig CONFIG_ATH9K_HTC y
-            set_kconfig CONFIG_CARL9170 y
+            set_kconfig CONFIG_ATH_CARDS m
+            set_kconfig CONFIG_ATH9K_HTC m
+            set_kconfig CONFIG_CARL9170 m
             set_kconfig CONFIG_WLAN_VENDOR_MEDIATEK y
-            set_kconfig CONFIG_MT7601U y
-            set_kconfig CONFIG_MT76x0U y
-            set_kconfig CONFIG_MT76x2U y
+            set_kconfig CONFIG_MT7601U m
+            set_kconfig CONFIG_MT76x0U m
+            set_kconfig CONFIG_MT76x2U m
             set_kconfig CONFIG_WLAN_VENDOR_ZYDAS y
-            set_kconfig CONFIG_ZD1211RW y
-            echo "[+] External USB Wi-Fi + monitor mode built IN (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on a built-in cfg80211/mac80211 - the NetHunter approach, no modules to load. Plug the adapter and use iw/airmon-ng. cfg80211/mac80211 move into the Image; the post-build KMI check still gates any CRC shift."
+            set_kconfig CONFIG_ZD1211RW m
+            echo "[+] External USB Wi-Fi + monitor mode as modules (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on cfg80211/mac80211 - GKI keeps cfg80211 modular, so they build as .ko and are declared in the GKI module list by the next step. KMI-safe (append-only). Collected into the wifi-modules artifact; load with the bundled script."
           fi
 
           set_kconfig CONFIG_WIREGUARD y
@@ -1321,6 +1319,24 @@ jobs:
           KLEAF_CK="../build/kernel/kleaf/common_kernels.bzl"
           if [ -f "$KLEAF_CK" ]; then
             sed -i 's/"match" if pre_defconfig_fragments else "minimized"/"disabled"/' "$KLEAF_CK" || true
+          fi
+
+      - name: Declare Wi-Fi modules in the GKI module list (Kleaf)
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          MB="common/modules.bzl"
+          [ -f "$MB" ] || { echo "::error::common/modules.bzl not found - cannot declare the Wi-Fi modules, Kleaf would reject them"; exit 1; }
+          grep -q '_COMMON_GKI_MODULES_LIST = \[' "$MB" || { echo "::error::_COMMON_GKI_MODULES_LIST not found in modules.bzl (tree layout changed) - tell me and I will re-point the injection"; exit 1; }
+          MODS="drivers/misc/eeprom/eeprom_93cx6.ko lib/crc-itu-t.ko net/wireless/cfg80211.ko net/mac80211/mac80211.ko drivers/net/wireless/ath/ath.ko drivers/net/wireless/ath/ath9k/ath9k_hw.ko drivers/net/wireless/ath/ath9k/ath9k_common.ko drivers/net/wireless/ath/ath9k/ath9k_htc.ko drivers/net/wireless/ath/carl9170/carl9170.ko drivers/net/wireless/realtek/rtl818x/rtl8187/rtl8187.ko drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.ko drivers/net/wireless/ralink/rt2x00/rt2x00lib.ko drivers/net/wireless/ralink/rt2x00/rt2x00usb.ko drivers/net/wireless/ralink/rt2x00/rt2500usb.ko drivers/net/wireless/ralink/rt2x00/rt73usb.ko drivers/net/wireless/ralink/rt2x00/rt2800lib.ko drivers/net/wireless/ralink/rt2x00/rt2800usb.ko drivers/net/wireless/mediatek/mt7601u/mt7601u.ko drivers/net/wireless/mediatek/mt76/mt76.ko drivers/net/wireless/mediatek/mt76/mt76-usb.ko drivers/net/wireless/mediatek/mt76/mt76x02-lib.ko drivers/net/wireless/mediatek/mt76/mt76x02-usb.ko drivers/net/wireless/mediatek/mt76/mt76x0/mt76x0-common.ko drivers/net/wireless/mediatek/mt76/mt76x0/mt76x0u.ko drivers/net/wireless/mediatek/mt76/mt76x2/mt76x2-common.ko drivers/net/wireless/mediatek/mt76/mt76x2/mt76x2u.ko drivers/net/wireless/zydas/zd1211rw/zd1211rw.ko"
+          if grep -q 'rtl8xxxu.ko' "$MB"; then
+            echo "[i] Wi-Fi modules already declared in modules.bzl"
+          else
+            awk -v mods="$MODS" '
+              /_COMMON_GKI_MODULES_LIST = \[/ && !d { print; n=split(mods,a," "); for(i=1;i<=n;i++) print "    \"" a[i] "\","; d=1; next }
+              { print }' "$MB" > "$MB.tmp" && mv "$MB.tmp" "$MB"
+            echo "[+] declared $(echo $MODS | wc -w) Wi-Fi modules in _COMMON_GKI_MODULES_LIST"
           fi
 
       - name: Compile Kernel (${{ matrix.kernel_version }} - Auto Bazel / build.sh Dispatch)
@@ -1817,6 +1833,76 @@ jobs:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
           path: AnyKernel3/*
           if-no-files-found: error
+
+      - name: Collect Wi-Fi adapter modules
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          OUT="wifi_modules"; rm -rf "$OUT"; mkdir -p "$OUT"
+          WANT='cfg80211|mac80211|rtl8187|rtl8xxxu|rt2x00|rt2800|rt2500usb|rt73usb|ath9k_htc|ath9k_common|ath9k_hw|/ath\.ko$|carl9170|mt7601u|mt76|zd1211rw|crc-itu-t|eeprom_93cx6'
+          n=0
+          while IFS= read -r ko; do b="$(basename "$ko")"; [ -e "$OUT/$b" ] || { cp -f "$ko" "$OUT/" && n=$((n+1)); }; done < <(find -L kernel_workspace -type f -name '*.ko' 2>/dev/null | grep -Ei "$WANT" | sort -u || true)
+          if [ "$n" -eq 0 ]; then
+            echo "::warning::enable_wifi_adapters was ON but no Wi-Fi .ko were collected - check the build declared and built them"
+            exit 0
+          fi
+
+          FW="$OUT/firmware"; mkdir -p "$FW"; fw_n=0
+          fw_get() {
+            local f="$1" d; d="$FW/$(dirname "$f")"; mkdir -p "$d"
+            for base in \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain" \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main"; do
+              if curl -fsSL --retry 2 "$base/$f" -o "$FW/$f" 2>/dev/null && [ -s "$FW/$f" ]; then
+                fw_n=$((fw_n+1)); return 0
+              fi
+            done
+            rm -f "$FW/$f"; echo "  (firmware not found upstream: $f)"
+          }
+          for f in \
+            rtlwifi/rtl8188fufw.bin rtlwifi/rtl8188eufw.bin \
+            rtlwifi/rtl8192cufw.bin rtlwifi/rtl8192cufw_A.bin rtlwifi/rtl8192cufw_B.bin rtlwifi/rtl8192cufw_TMSC.bin \
+            rtlwifi/rtl8192eu_nic.bin rtlwifi/rtl8723bu_nic.bin rtlwifi/rtl8192fu_nic.bin \
+            rtlwifi/rtl8710bufw_SMIC.bin rtlwifi/rtl8710bufw_UMC.bin \
+            ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw carl9170-1.fw \
+            rt2860.bin rt2870.bin rt3070.bin rt3071.bin rt3090.bin \
+            mediatek/mt7601u.bin mediatek/mt7610u.bin mediatek/mt7662.bin mediatek/mt7662_rom_patch.bin \
+            zd1211/zd1211_ub zd1211/zd1211_uphr zd1211/zd1211b_ub zd1211/zd1211b_uphr; do
+            fw_get "$f"
+          done
+          find "$FW" -type d -empty -delete 2>/dev/null || true
+
+          vermagic="$(modinfo "$OUT"/cfg80211.ko 2>/dev/null | awk '/^vermagic:/{print $2}')"
+          { echo '#!/system/bin/sh'
+            echo '# @Dev_DcS - load external Wi-Fi adapter modules + bundled firmware as root'
+            echo 'cd "$(dirname "$0")" || exit 1'
+            echo 'if [ -d firmware ]; then'
+            echo '  mkdir -p /data/vendor/firmware'
+            echo '  cp -rf firmware/. /data/vendor/firmware/ 2>/dev/null'
+            echo '  [ -w /sys/module/firmware_class/parameters/path ] && echo /data/vendor/firmware > /sys/module/firmware_class/parameters/path'
+            echo 'fi'
+            echo 'for p in 1 2 3 4 5; do for ko in *.ko; do insmod "$ko" 2>/dev/null; done; done'
+            echo 'echo "loaded - plug the adapter, then: iw dev ; iw phy phy0 interface add mon0 type monitor ; ip link set mon0 up"'
+          } > "$OUT/load-wifi.sh"
+          { echo "External USB Wi-Fi adapter modules + firmware for this exact kernel (vermagic ${vermagic:-see modinfo})."
+            echo "They load ONLY on the kernel they were built with."
+            echo "Covers: Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb RT30xx-RT55xx, Atheros ath9k_htc + carl9170, MediaTek mt7601u/mt76x2u, zd1211rw."
+            echo "Firmware ($fw_n blobs) is bundled under firmware/; load-wifi.sh copies it to /data/vendor/firmware and points the kernel loader there (firmware_class.path)."
+            echo "If an adapter still reports missing firmware, SELinux may block the kernel read - a rooted 'setenforce 0' while testing confirms it."
+            echo "Out-of-tree (not here): Realtek 8812au/8814au/8821cu (Alfa AC) - ask to add separately."
+            echo "Load: push this folder to the phone, then  su -c 'sh load-wifi.sh'"
+            echo "Signed: @Dev_DcS"
+          } > "$OUT/README.txt"
+          echo "[+] collected $n Wi-Fi .ko + $fw_n firmware blobs (vermagic ${vermagic:-?})"
+
+      - name: Upload Wi-Fi adapter modules
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-wifi-modules"
+          path: wifi_modules/*
+          if-no-files-found: ignore
 
       - name: Upload BuildInfo & Mosey Companion Bundle
         uses: actions/upload-artifact@v7
