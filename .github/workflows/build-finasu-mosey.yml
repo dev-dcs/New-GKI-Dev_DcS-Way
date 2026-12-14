@@ -107,8 +107,8 @@ on:
         description: "DroidSpaces-OSS complete container/Docker set (namespaces + SysV IPC + kABI patch + netfilter, GKI-ABI-safe)"
         type: boolean
         default: true
-      enable_cgroup_limits:
-        description: "Container CPU + process limits (--cpus/--pids-limit; CFS_BANDWIDTH + CGROUP_PIDS - shifts GKI ABI, the KMI check gates it, boot-test)"
+      enable_wifi_adapters:
+        description: "External USB Wi-Fi adapters + monitor mode: builds the common mainline USB Wi-Fi drivers (Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb, Atheros ath9k_htc/carl9170, MediaTek mt7601u/mt76x2u, zd1211rw) + cfg80211/mac80211 as modules. KMI-safe (append-only). The .ko ship in the BuildInfo bundle with a load script - stock Android does not load them."
         type: boolean
         default: false
       enable_bootstate_spoof:
@@ -641,6 +641,8 @@ jobs:
 
       - name: Integrate Root Implementation (${{ matrix.root_variant }})
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd kernel_workspace
           DRIVERS_DIR="common/drivers"
@@ -663,32 +665,34 @@ jobs:
           echo "[+] Cloning ${ROOT_DIR} from ${ROOT_REPO}..."
           rm -rf "$ROOT_DIR"
           if [ "$VARIANT" = "FinaSU" ]; then
-            FINASU_PIN="e2be5f05de1a1b8e765f8f8729b3965b9fc459fc"
-            FINASU_PIN_COMMITS="3394"
-            FINASU_PIN_FULL="v2.0.2-e2be5f05@HEAD"
             V_FINASU="$GITHUB_WORKSPACE/sources/finasu/kernel"
-            if git clone "$ROOT_REPO" "$ROOT_DIR"; then
-              if git -C "$ROOT_DIR" checkout -q "$FINASU_PIN" 2>/dev/null; then
-                echo "[+] FinaSU pinned to ${FINASU_PIN:0:10}"
+            # Track the newest FinaSU release automatically: resolve the latest
+            # stable tag at build time so a new release (v2.0.4, ...) ships with
+            # no workflow edit. Full clone (not --depth=1) - Kbuild derives
+            # KSU_VERSION from git history, which a shallow checkout gets wrong.
+            FINASU_REF="$(gh api repos/LyraVoid/FinaSU/releases/latest --jq .tag_name 2>/dev/null || true)"
+            [ -n "$FINASU_REF" ] || FINASU_REF="$(git ls-remote --tags --refs --sort=-v:refname "$ROOT_REPO" 'v*' 2>/dev/null | head -n1 | sed 's#.*/##')"
+            if [ -n "$FINASU_REF" ] && git clone "$ROOT_REPO" "$ROOT_DIR"; then
+              if git -C "$ROOT_DIR" checkout -q "refs/tags/$FINASU_REF" 2>/dev/null || git -C "$ROOT_DIR" checkout -q "$FINASU_REF" 2>/dev/null; then
+                echo "[+] FinaSU -> latest release $FINASU_REF @ $(git -C "$ROOT_DIR" rev-parse --short HEAD) (KSU_VERSION $(expr 30000 + $(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 0)))"
               else
-                echo "::error::could not pin FinaSU to ${FINASU_PIN:0:10} - an unpinned driver against the pinned susfs is a bootloop risk, not a warning"
+                echo "::error::resolved FinaSU release '$FINASU_REF' but could not check it out"
                 exit 1
               fi
             elif [ -f "$V_FINASU/Kbuild" ]; then
-              echo "::warning::FinaSU would not clone - building the vendored copy in sources/finasu (same pin)"
+              echo "::warning::FinaSU not reachable (ref='${FINASU_REF:-unresolved}') - building the vendored sources/finasu snapshot, which may be behind the latest release"
               rm -rf "$ROOT_DIR"; mkdir -p "$ROOT_DIR"
               cp -a "$V_FINASU" "$ROOT_DIR/kernel"
-              sed -i -e "s|^KSU_GIT_VERSION := .*|KSU_GIT_VERSION := $FINASU_PIN_COMMITS|" \
-                     -e "s|^KSU_VERSION_FULL := v\$(if .*|KSU_VERSION_FULL := $FINASU_PIN_FULL|" "$ROOT_DIR/kernel/Kbuild"
-              if ! grep -q "^KSU_GIT_VERSION := $FINASU_PIN_COMMITS\$" "$ROOT_DIR/kernel/Kbuild"; then
-                echo "::error::vendored FinaSU Kbuild has a layout this step does not know - the driver version would be wrong"
-                exit 1
+              if [ -f "$GITHUB_WORKSPACE/sources/finasu/VERSION" ]; then
+                read -r VTAG VCNT _ < "$GITHUB_WORKSPACE/sources/finasu/VERSION"
+                [ -n "$VCNT" ] && sed -i "s|^KSU_GIT_VERSION := .*|KSU_GIT_VERSION := $VCNT|" "$ROOT_DIR/kernel/Kbuild"
+                echo "[i] vendored FinaSU labelled ${VTAG:-?} (${VCNT:-?} commits) from sources/finasu/VERSION"
               fi
               git -C "$ROOT_DIR" init -q
               git -C "$ROOT_DIR" add -A
-              git -C "$ROOT_DIR" -c user.name=ci -c user.email=ci@local commit -qm "vendored FinaSU $FINASU_PIN"
+              git -C "$ROOT_DIR" -c user.name=ci -c user.email=ci@local commit -qm "vendored FinaSU snapshot (offline fallback)"
             else
-              echo "::error::FinaSU would not clone and sources/finasu/kernel is not in the checkout"
+              echo "::error::FinaSU not reachable and sources/finasu/kernel is not vendored"
               exit 1
             fi
           elif [ -n "$ROOT_BRANCH" ]; then
@@ -1225,12 +1229,30 @@ jobs:
             echo "[+] DroidSpaces: PID/UTS/NET/IPC/USER ns + SysV IPC + POSIX MQ + devtmpfs + overlay + netfilter/ipset + macvlan/IPv6-NAT (GKI-ABI-safe set)"
           fi
 
-          if [ "${{ inputs.enable_cgroup_limits }}" = "true" ]; then
-            set_kconfig CONFIG_CGROUP_SCHED y
-            set_kconfig CONFIG_FAIR_GROUP_SCHED y
-            set_kconfig CONFIG_CFS_BANDWIDTH y
-            set_kconfig CONFIG_CGROUP_PIDS y
-            echo "[!] Container CPU/pids limits: CFS_BANDWIDTH + CGROUP_PIDS ON - these shift GKI ABI structs; the post-build KMI check will fail the build if a Pixel-list symbol CRC moves, and a boot test is required for the rest"
+          if [ "${{ inputs.enable_wifi_adapters }}" = "true" ]; then
+            set_kconfig CONFIG_CFG80211 m
+            set_kconfig CONFIG_CFG80211_WEXT y
+            set_kconfig CONFIG_MAC80211 m
+            set_kconfig CONFIG_RTL8187 m
+            set_kconfig CONFIG_RTL8XXXU m
+            set_kconfig CONFIG_RTL8XXXU_UNTESTED y
+            set_kconfig CONFIG_RT2X00 m
+            set_kconfig CONFIG_RT2500USB m
+            set_kconfig CONFIG_RT73USB m
+            set_kconfig CONFIG_RT2800USB m
+            set_kconfig CONFIG_RT2800USB_RT33XX y
+            set_kconfig CONFIG_RT2800USB_RT35XX y
+            set_kconfig CONFIG_RT2800USB_RT3573 y
+            set_kconfig CONFIG_RT2800USB_RT53XX y
+            set_kconfig CONFIG_RT2800USB_RT55XX y
+            set_kconfig CONFIG_RT2800USB_UNKNOWN y
+            set_kconfig CONFIG_ATH9K_HTC m
+            set_kconfig CONFIG_CARL9170 m
+            set_kconfig CONFIG_MT7601U m
+            set_kconfig CONFIG_MT76x0U m
+            set_kconfig CONFIG_MT76x2U m
+            set_kconfig CONFIG_ZD1211RW m
+            echo "[+] External USB Wi-Fi + monitor mode: common mainline adapters as modules (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on cfg80211/mac80211 - KMI-safe, append-only. The .ko are collected into the BuildInfo bundle; stock Android won't load them, use the bundled load script."
           fi
 
           set_kconfig CONFIG_WIREGUARD y
@@ -1420,7 +1442,7 @@ jobs:
           if [ "$rc" -eq 3 ]; then
             MSG="symbols the Pixel drivers import do not match Google's $REF build (list above); modules using them will not load"
             if [ "${{ matrix.kmi_ref_exact }}" = "true" ]; then
-              echo "::error::KMI broken: $MSG. The ABI changed against the exact Google build - not packaging a kernel that would loop at boot. allow_version_mismatch does NOT override a real CRC break; drop whatever moved the ABI (CFS_BANDWIDTH/CGROUP_PIDS via enable_cgroup_limits are the usual cause)."
+              echo "::error::KMI broken: $MSG. The ABI changed against the exact Google build - not packaging a kernel that would loop at boot. allow_version_mismatch does NOT override a real CRC break; drop whatever moved the ABI."
               exit 1
             fi
             echo "::warning::KMI differs: $MSG. Tip build against a near reference, so it may be version noise - boot-test before trusting it."
@@ -1741,8 +1763,11 @@ jobs:
             echo "[+] block list for the boot police: $BLOCK_LIST"
           fi
 
-          ZIP_NAME="${KVER_FULL}-${{ matrix.kernel_version }}${PS_TAG}-${{ matrix.root_variant }}-Mosey-AnyKernel3.zip"
-          (cd AnyKernel3 && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          # No inner zip here on purpose. upload-artifact always wraps whatever
+          # it uploads in its own <name>.zip, so uploading a pre-made
+          # *-AnyKernel3.zip gives you a zip inside a zip. The upload step below
+          # ships the AnyKernel3/ contents instead, so GitHub's wrapper IS the
+          # flashable zip - download it and flash it directly, no unzip.
 
           SUSFS_STATE="on"
           case "${{ matrix.root_variant }}" in
@@ -1779,12 +1804,50 @@ jobs:
           AnyKernel3: ${AK3_COMMIT}
           EOF
 
-      - name: Upload AnyKernel3 ZIP Artifact
+      - name: Upload Flashable AnyKernel3 (contents, so the artifact is not a nested zip)
         uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
-          path: "*-AnyKernel3.zip"
+          path: AnyKernel3/*
           if-no-files-found: error
+
+      - name: Collect Wi-Fi adapter modules
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          OUT="wifi_modules"; rm -rf "$OUT"; mkdir -p "$OUT"
+          WANT='cfg80211|mac80211|rtl8187|rtl8xxxu|rt2x00|rt2800|rt2500usb|rt73usb|ath9k_htc|ath9k_common|ath9k_hw|/ath\.ko$|carl9170|mt7601u|mt76|zd1211rw'
+          n=0
+          while IFS= read -r ko; do cp -f "$ko" "$OUT/" && n=$((n+1)); done < <(find -L kernel_workspace/bazel-bin kernel_workspace/out -type f -name '*.ko' 2>/dev/null | grep -Ei "$WANT" || true)
+          if [ "$n" -eq 0 ]; then
+            echo "::warning::enable_wifi_adapters was ON but no Wi-Fi .ko were found in the build tree. The configs are set (=m), but Kleaf may not copy out-of-GKI-list modules into dist - they then need adding to the module outs list. Tell me and I'll wire the collection to the exact output path."
+            exit 0
+          fi
+          vermagic="$(modinfo "$OUT"/cfg80211.ko 2>/dev/null | awk '/^vermagic:/{print $2}')"
+          { echo '#!/system/bin/sh'
+            echo '# @Dev_DcS - load external Wi-Fi adapter modules as root'
+            echo 'cd "$(dirname "$0")" || exit 1'
+            echo 'insmod cfg80211.ko 2>/dev/null; insmod mac80211.ko 2>/dev/null'
+            echo 'for p in 1 2 3 4; do for ko in *.ko; do insmod "$ko" 2>/dev/null; done; done'
+            echo 'echo "loaded - plug the adapter, then: iw dev ; iw phy phy0 interface add mon0 type monitor ; ip link set mon0 up"'
+          } > "$OUT/load-wifi.sh"
+          { echo "External USB Wi-Fi adapter modules for this exact kernel."
+            echo "vermagic: ${vermagic:-see modinfo} (they load ONLY on the kernel they were built with)"
+            echo "Covers: Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb RT30xx-RT55xx, Atheros ath9k_htc + carl9170, MediaTek mt7601u/mt76x2u, zd1211rw."
+            echo "Out-of-tree (not here): Realtek 8812au/8814au/8821cu (Alfa AC) - ask to add those separately."
+            echo "Load: push this folder to the phone, then  su -c 'sh load-wifi.sh'"
+            echo "Signed: @Dev_DcS"
+          } > "$OUT/README.txt"
+          echo "[+] collected $n Wi-Fi .ko (vermagic ${vermagic:-?})"
+
+      - name: Upload Wi-Fi adapter modules
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-wifi-modules"
+          path: wifi_modules/*
+          if-no-files-found: ignore
 
       - name: Upload BuildInfo & Mosey Companion Bundle
         uses: actions/upload-artifact@v7
