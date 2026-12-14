@@ -2,7 +2,7 @@ name: Build FinaSU for Pixel 10 (WildKernels + SUSFS + Mosey + Integrity)
 run-name: "${{ inputs.kernel_build_version }} | ${{ inputs.gki_lts_version }} | KMI ${{ inputs.kmi_generation }} | ${{ inputs.page_size }} | FinaSU + Mosey"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.kernel_build_version }}-${{ inputs.root_variant }}
@@ -1692,17 +1692,6 @@ jobs:
           echo "built=1" >> "$GITHUB_OUTPUT"
           unzip -l "$ZIP" | tail -25
 
-      - name: Upload Mosey module
-        if: ${{ steps.mosey.outputs.built == '1' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey"
-          path: |
-            *-Mosey-enabler.zip
-            *-Mosey-wonder.zip
-          if-no-files-found: ignore
-
       - name: Package Flashable AnyKernel3 Archive & BuildInfo
         shell: bash
         env:
@@ -1827,7 +1816,7 @@ jobs:
           AnyKernel3: ${AK3_COMMIT}
           EOF
 
-      - name: Upload Flashable AnyKernel3 (contents, so the artifact is not a nested zip)
+      - name: Upload flashable AnyKernel3 (folder contents - the artifact zip IS the flashable)
         uses: actions/upload-artifact@v7
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
@@ -1896,22 +1885,6 @@ jobs:
           } > "$OUT/README.txt"
           echo "[+] collected $n Wi-Fi .ko + $fw_n firmware blobs (vermagic ${vermagic:-?})"
 
-      - name: Upload Wi-Fi adapter modules
-        if: ${{ inputs.enable_wifi_adapters == true }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-wifi-modules"
-          path: wifi_modules/*
-          if-no-files-found: ignore
-
-      - name: Upload BuildInfo & Mosey Companion Bundle
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Mosey-BuildInfo"
-          path: |
-            BuildInfo.txt
-            mosey_out/*
-
       - name: Fetch matching root manager APK (${{ matrix.root_variant }})
         shell: bash
         env:
@@ -1943,13 +1916,6 @@ jobs:
             echo "::warning::no .apk in $MGR_REPO latest release (or repo unavailable); install the $MGR_REPO manager by hand"
           fi
 
-      - name: Upload Root Manager APK
-        if: hashFiles('managers/*.apk') != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Manager"
-          path: managers/*.apk
-
       - name: Fetch KPatch-Next-Module (KPM runtime for the manager)
         if: ${{ inputs.bundle_kpm }}
         shell: bash
@@ -1966,14 +1932,6 @@ jobs:
             cp "$GITHUB_WORKSPACE"/sources/kpms/*.kpm kpm_out/
             echo "[+] vendored KPMs along for the ride: $(cd kpm_out && ls *.kpm 2>/dev/null | tr '\n' ' ')"
           fi
-
-      - name: Upload KPM bundle
-        if: ${{ inputs.bundle_kpm }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-KPM"
-          path: kpm_out/*
-          if-no-files-found: ignore
 
       - name: Fetch metamodule (${{ inputs.metamodule }})
         shell: bash
@@ -1996,13 +1954,6 @@ jobs:
           else
             echo "::warning::could not fetch $META_REPO (no zip asset or repo unavailable); install the metamodule by hand"
           fi
-
-      - name: Upload metamodule
-        if: ${{ hashFiles('metamodule_out/*') != '' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-${{ inputs.metamodule }}"
-          path: metamodule_out/*
 
       - name: Build Re-Kernel module (out-of-tree, experimental, @Dev_DcS)
         if: ${{ inputs.enable_rekernel }}
@@ -2059,12 +2010,59 @@ jobs:
           (cd "$PKG" && zip -rqX "$ZIP" .)
           echo "[+] packaged $(basename "$ZIP")"
 
-      - name: Upload Re-Kernel module
-        if: ${{ inputs.enable_rekernel && hashFiles('Re-Kernel-*-DevDcS.zip') != '' }}
+      - name: Bundle everything into one download
+        id: bundle
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          TAG="${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}"
+          B="$GITHUB_WORKSPACE/bundle"; rm -rf "$B"; mkdir -p "$B"
+          (cd AnyKernel3 && zip -qr9 "$B/$TAG-Mosey-AnyKernel3.zip" .)
+          for z in *-Mosey-enabler.zip *-Mosey-wonder.zip Re-Kernel-*-DevDcS.zip; do if [ -f "$z" ]; then cp -f "$z" "$B/"; fi; done
+          for a in managers/*.apk; do if [ -f "$a" ]; then cp -f "$a" "$B/${{ matrix.root_variant }}-Manager-$(basename "$a")"; fi; done
+          [ -f BuildInfo.txt ] && cp -f BuildInfo.txt "$B/$TAG-BuildInfo.txt" || true
+          for d in mosey_out:Mosey-companion kpm_out:KPM metamodule_out:${{ inputs.metamodule }} wifi_modules:wifi_modules; do
+            src=${d%%:*}; dst=${d#*:}
+            if [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ]; then cp -a "$src" "$B/$dst"; fi
+          done
+          { echo "$TAG - built $(date -u '+%F %T UTC') by @Dev_DcS"
+            echo
+            echo "$TAG-Mosey-AnyKernel3.zip  flash this one (KernelSU manager / recovery) - it is the kernel"
+            ls "$B" | grep -E 'Mosey-(enabler|wonder)\.zip$' | sed 's/$/  root module, install from the manager/' || true
+            ls "$B" | grep -E '^Re-Kernel.*\.zip$' | sed 's/$/  root module, install from the manager/' || true
+            ls "$B" | grep -E 'Manager-.*\.apk$' | sed 's/$/  manager app/' || true
+            [ -d "$B/KPM" ] && echo "KPM/  KPatch runtime + vendored .kpm" || true
+            [ -d "$B/${{ inputs.metamodule }}" ] && echo "${{ inputs.metamodule }}/  metamodule zip(s)" || true
+            [ -d "$B/wifi_modules" ] && echo "wifi_modules/  USB Wi-Fi .ko + firmware + load-wifi.sh" || true
+            [ -d "$B/Mosey-companion" ] && echo "Mosey-companion/  companion files" || true
+            echo "$TAG-BuildInfo.txt  what went into this build"
+          } > "$B/README.txt"
+          rm -f "$TAG-Mosey-All.zip" && (cd bundle && zip -qr9 "../$TAG-Mosey-All.zip" .)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "[+] bundle:"; (cd "$B" && ls -la)
+
+      - name: Upload the one bundle (download = one zip with everything in it)
         uses: actions/upload-artifact@v7
         with:
-          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Re-Kernel"
-          path: Re-Kernel-*-DevDcS.zip
+          name: "${{ steps.bundle.outputs.tag }}-Mosey-All"
+          path: bundle/*
+          if-no-files-found: error
+
+      - name: Publish as release assets (every file downloads as-is, nothing wrapped)
+        if: ${{ vars.PUBLISH_RELEASE != 'false' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          REL="build-${{ github.run_number }}"
+          TAG="${{ steps.bundle.outputs.tag }}"
+          gh release view "$REL" >/dev/null 2>&1 || gh release create "$REL" --prerelease --target "$GITHUB_SHA" \
+            --title "Kernel build #${{ github.run_number }} ($(date -u +%F))" \
+            --notes "Built by run ${{ github.run_id }}. Every asset downloads as-is: *-AnyKernel3.zip is the flashable kernel, *-All.zip has everything from that variant." || true
+          sleep 3
+          gh release upload "$REL" "$TAG-Mosey-All.zip" bundle/*.zip bundle/*.apk bundle/*-BuildInfo.txt --clobber \
+            || echo "::warning::release upload failed - the artifacts above still have everything"
 
   integrity-bundle:
     name: "Integrity Tools bundle (once per run)"
@@ -2089,9 +2087,19 @@ jobs:
           rm -f Integrity_Tools.zip
           zip -rqX Integrity_Tools.zip Integrity_Tools || true
 
-      - name: Upload Integrity_Tools.zip
-        if: ${{ inputs.integrity_bundle && hashFiles('Integrity_Tools.zip') != '' }}
+      - name: Upload Integrity Tools (folder contents, one zip)
+        if: ${{ inputs.integrity_bundle && hashFiles('Integrity_Tools/**') != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: Integrity_Tools
-          path: Integrity_Tools.zip
+          path: Integrity_Tools/*
+
+      - name: Attach Integrity Tools to the release
+        if: ${{ vars.PUBLISH_RELEASE != 'false' && hashFiles('Integrity_Tools.zip') != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REL="build-${{ github.run_number }}"
+          for i in 1 2 3 4 5 6; do gh release view "$REL" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$REL" Integrity_Tools.zip --clobber || echo "::warning::no release to attach to yet (kernel job still running, or releases are off)"
