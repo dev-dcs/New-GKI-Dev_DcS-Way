@@ -1883,7 +1883,7 @@ jobs:
           Root Implementation: FullHouse (${{ inputs.core }} @ $(cut -c1-10 kernel_workspace/fullhouse_commit.txt 2>/dev/null || echo ?))
           Manager lock: ca.devdcs.fullhouse + backup key, dynamic manager ${{ inputs.dynamic_manager }}
           Root folder (FH_ROOT): ${{ inputs.fh_root }}
-          Metamodule: Hybrid (built-in VFS $(cat kernel_workspace/hybridmount_ref.txt 2>/dev/null || echo ?), CONFIG_HYBRIDMOUNT $(cfg_state HYBRIDMOUNT))
+          Mount: Hybrid Mount inside ksud (kernel VFS $(cat kernel_workspace/hybridmount_ref.txt 2>/dev/null || echo ?), CONFIG_HYBRIDMOUNT $(cfg_state HYBRIDMOUNT))
           Partition Guards: Baseband-guard $(cfg_state BBG), nv_guard $(cfg_state NV_WRITE_GUARD)
           Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
           Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
@@ -1981,28 +1981,6 @@ jobs:
             echo "[+] vendored KPMs along for the ride: $(cd kpm_out && ls *.kpm 2>/dev/null | tr '\n' ' ')"
           fi
 
-      - name: Fetch metamodule (Hybrid)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p metamodule_out
-          case "Hybrid" in
-            NoMount)        META_REPO="maxsteeel/nomount" ;;
-            ZeroMount)      META_REPO="Enginex0/zeromount" ;;
-            Mountify)       META_REPO="backslashxx/mountify" ;;
-            Hybrid)         META_REPO="Hybrid-Mount/meta-hybrid_mount" ;;
-            Magic-Mount-rs) META_REPO="Tools-cx-app/meta-magic_mount-rs" ;;
-            *)              META_REPO="" ;;
-          esac
-          [ -z "$META_REPO" ] && { echo "[i] no metamodule to fetch"; exit 0; }
-          echo "[+] Fetching Hybrid module ($META_REPO, latest release)..."
-          if gh release download --repo "$META_REPO" --pattern '*.zip' --dir metamodule_out 2>/dev/null; then
-            echo "[+] metamodule zip(s): $(ls metamodule_out 2>/dev/null | tr '\n' ' ')"
-          else
-            echo "::warning::could not fetch $META_REPO (no zip asset or repo unavailable); install the metamodule by hand"
-          fi
-
       - name: Build Re-Kernel module (out-of-tree, experimental, @Dev_DcS)
         if: ${{ inputs.enable_rekernel }}
         shell: bash
@@ -2084,7 +2062,7 @@ jobs:
           for z in *-Mosey-enabler.zip *-Mosey-wonder.zip Re-Kernel-*-DevDcS.zip; do if [ -f "$z" ]; then cp -f "$z" "$B/"; fi; done
           for a in managers/*.apk; do if [ -f "$a" ]; then cp -f "$a" "$B/$(basename "$a")"; fi; done
           [ -f BuildInfo.txt ] && cp -f BuildInfo.txt "$B/$TAG-BuildInfo.txt" || true
-          for d in mosey_out:Mosey-companion kpm_out:KPM metamodule_out:Hybrid house_chips:house-chips wifi_modules:wifi_modules; do
+          for d in mosey_out:Mosey-companion kpm_out:KPM house_chips:house-chips wifi_modules:wifi_modules; do
             src=${d%%:*}; dst=${d#*:}
             if [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ]; then cp -a "$src" "$B/$dst"; fi
           done
