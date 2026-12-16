@@ -1,0 +1,1981 @@
+name: Build FullHouse kernel (FinaSU fork + SUSFS + Hybrid Mount + Mosey)
+run-name: "${{ inputs.kernel_build_version }} | ${{ inputs.gki_lts_version }} | KMI ${{ inputs.kmi_generation }} | ${{ inputs.page_size }} | FullHouse + Mosey"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.kernel_build_version }}-fullhouse
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_build_version:
+        description: "Kernel family = the phone's stock kernel (`uname -r` 6.6.x-android15-... is android15-6.6, 6.1.x-android14-... is android14-6.1). 'all' builds 6.1 / 6.6 in parallel"
+        type: choice
+        options:
+          - android15-6.6
+          - android14-6.1
+          - all
+        default: android15-6.6
+      gki_lts_version:
+        description: "Sublevel: 'All' builds every released sublevel on the family's KMI generation, 'LTS' just the branch tip, or the last digits of a specific one (e.g. 150)"
+        type: string
+        default: "All"
+      kmi_generation:
+        description: "KMI generation of the phone's stock kernel = the number after 'androidNN-' in `uname -r` (6.12.81-android16-6-g... is 6). 'auto' = the one Google's newest release branch is on. A kernel of another generation bootloops."
+        type: string
+        default: "auto"
+      kernel_name:
+        description: "Custom kernel name for uname (e.g. Dev_DcS). Letters/digits/._- only. Blank = stock."
+        type: string
+        default: ""
+      page_size:
+        description: "ARM64 page size - keep 4k unless your Pixel 10 runs 16KB pages (check: getconf PAGE_SIZE). Wrong value won't boot."
+        type: choice
+        options:
+          - 4k
+          - 16k
+        default: 4k
+      core:
+        description: "FullHouse core fork to build the root driver from, as owner/repo@branch-or-tag. Private repo: add a FULLHOUSE_TOKEN secret."
+        type: string
+        default: "dev-dcs/FullHouse@fullhouse"
+      fh_root:
+        description: "Root folder for modules and ksud (FH_ROOT). Keep /data/adb unless the FullHouse app was built with the same path."
+        type: string
+        default: "/data/adb"
+      dynamic_manager:
+        description: "Dynamic manager (CONFIG_KSU_DYNAMIC_MANAGER). Off = only the FullHouse key and its backup can manage root."
+        type: boolean
+        default: false
+      release_type:
+        description: "Release Type"
+        type: choice
+        options:
+          - CI
+          - Pre-Release
+          - Release
+        default: CI
+      use_cache:
+        description: "Use ccache & Bazel cache (restore/save)"
+        type: boolean
+        default: true
+      allow_version_mismatch:
+        description: "Module Check Bypass (force check_version() to pass on mismatched module CRCs)"
+        type: boolean
+        default: false
+
+      susfs_ref:
+        description: "SUSFS commit/tag/branch to pin before patching (blank = tip of the gki-* branch). The exact commit used is written into BuildInfo."
+        type: string
+        default: ""
+      block_modules:
+        description: "Vendor modules to keep from loading at boot, comma-separated (e.g. 'badmod,evilmod'). Baked into the boot cmdline as kernelsu.block_modules= when the AnyKernel3 zip flashes. Needs a driver shipping module_blacklist (KernelSU mainline, FinaSU, current KernelSU-Next)."
+        type: string
+        default: ""
+      bundle_kpm:
+        description: "Also fetch KPatch-Next-Module (adds KPM loading to KernelSU/Magisk managers; needs CONFIG_KALLSYMS_ALL, which the build sets and then verifies)."
+        type: boolean
+        default: true
+      security_patches:
+        description: "Security patch level: monthly = latest tagged GKI/LTS (Google monthly, tested); latest-cve = also apply post-release stable CVE fixes on top (bleeding edge, may skip on conflict - READ THE README WARNING); none = base as pinned"
+        type: choice
+        options:
+          - monthly
+          - latest-cve
+          - none
+        default: monthly
+      enable_bpf:
+        description: "Enable Extended BPF (BTF, eBPF, FUSE-BPF)"
+        type: boolean
+        default: true
+      enable_droidspaces:
+        description: "DroidSpaces-OSS complete container/Docker set (namespaces + SysV IPC + kABI patch + netfilter, GKI-ABI-safe)"
+        type: boolean
+        default: true
+      enable_wifi_adapters:
+        description: "External USB Wi-Fi adapters + monitor mode: builds the common mainline USB Wi-Fi drivers (Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb, Atheros ath9k_htc/carl9170, MediaTek mt7601u/mt76x2u, zd1211rw) + cfg80211/mac80211 as modules, declared in the GKI module list. KMI-safe. The .ko ship in a separate wifi-modules artifact with a load script; stock Android won't load them. Default off."
+        type: boolean
+        default: false
+      enable_bootstate_spoof:
+        description: "Boot-state concealment: rewrite verifiedboot/lock tokens in /proc/cmdline + ro.boot.* to locked (presentation only, KMI-safe, default off - boot-test; hardware attestation still needs a keybox)"
+        type: boolean
+        default: false
+      enable_performance:
+        description: "Enable WildKernels Performance Tuning & Compression Patches (LZ4/ZSTD)"
+        type: boolean
+        default: true
+
+      mosey_mode:
+        description: "Mosey Extended (wonder_mosey_wild) Driver Integration Mode - always on, pick how it integrates, not if"
+        type: choice
+        options:
+          - builtin
+          - module
+          - both
+        default: both
+      mosey_mac_addr:
+        description: "Default Locally-Administered MAC for Mosey wonder0 (NL80211 vendor subcmd 5)"
+        type: string
+        default: "6a:b0:5d:c7:27:3d"
+      enable_nlmon:
+        description: "Enable CONFIG_NLMON=y (nlmon0 netlink pcap capture for Mosey debugging)"
+        type: boolean
+        default: true
+
+      zram_algo:
+        description: "ZRAM default compressor: lz4 (fastest, default) or zstd (higher ratio, more effective RAM)"
+        type: choice
+        options:
+          - lz4
+          - zstd
+        default: lz4
+      enable_rekernel:
+        description: "Build Re-Kernel as an out-of-tree .ko (binder/signal netlink events). EXPERIMENTAL, OFF by default; needs a userspace consumer to do anything. Never affects the kernel image."
+        type: boolean
+        default: false
+
+jobs:
+  generate-matrix:
+    name: "Resolve Kernel & Root Matrix"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Build Dynamic Matrix JSON
+        id: set-matrix
+        shell: bash
+        env:
+          FH_CORE: ${{ inputs.core }}
+          FH_ROOT_IN: ${{ inputs.fh_root }}
+          REQ_LTS: ${{ inputs.gki_lts_version }}
+          REQ_KMI: ${{ inputs.kmi_generation }}
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
+        run: |
+          python3 - << 'EOF'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          req_family = "${{ inputs.kernel_build_version }}"
+          req_lts = os.environ.get("REQ_LTS", "").strip()
+          req_kmi = os.environ.get("REQ_KMI", "").strip().lower() or "auto"
+          req_root = "FullHouse"
+
+          def refuse(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          kernel_name = os.environ.get("KERNEL_NAME", "")
+          if not re.fullmatch(r"[A-Za-z0-9._-]*", kernel_name):
+              refuse(f"kernel_name '{kernel_name}' may only hold letters, digits and ._-")
+          susfs_ref = os.environ.get("SUSFS_REF", "")
+          if not re.fullmatch(r"[A-Za-z0-9._/-]*", susfs_ref):
+              refuse(f"susfs_ref '{susfs_ref}' does not look like a commit, tag or branch name")
+          mosey_mac = os.environ.get("MOSEY_MAC")
+          if mosey_mac is not None:
+              first = int(mosey_mac[:2], 16) if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mosey_mac) else None
+              if first is None or first & 1 or not first & 2:
+                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d")
+          roots = [req_root]
+          core = os.environ.get("FH_CORE", "")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(@[A-Za-z0-9._/-]+)?", core):
+              refuse(f"core '{core}' has to look like owner/repo@branch")
+          fh_root = os.environ.get("FH_ROOT_IN", "")
+          if not re.fullmatch(r"/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", fh_root) or fh_root.startswith(("/sdcard", "/storage")):
+              refuse(f"fh_root '{fh_root}' has to be an absolute path without a trailing slash, outside shared storage")
+
+          all_families = [
+              {"kernel_version": "android14-6.1",  "kver": "6.1",  "susfs_branch": "gki-android14-6.1",  "cache_type": "bazel", "build_tool": "bazel"},
+              {"kernel_version": "android15-6.6",  "kver": "6.6",  "susfs_branch": "gki-android15-6.6",  "cache_type": "bazel", "build_tool": "bazel"},
+          ]
+
+          selected = all_families if req_family == "all" else [f for f in all_families if f["kernel_version"] == req_family]
+
+          if req_kmi != "auto" and not req_kmi.isdigit():
+              print(f"::error::kmi_generation is '{req_kmi}': use 'auto' or the number from `uname -r` (…-android16-6-… is 6)")
+              sys.exit(1)
+
+          GOOGLE = "https://android.googlesource.com"
+
+          def fetch(url):
+              for attempt in (1, 2, 3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=30) as r:
+                          return r.read()
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404 or attempt == 3:
+                          raise
+                  except Exception:
+                      if attempt == 3:
+                          raise
+                  time.sleep(2 * attempt)
+
+          def gitiles(repo, ref, path):
+              return base64.b64decode(fetch(f"{GOOGLE}/{repo}/+/refs/heads/{ref}/{path}?format=TEXT")).decode("utf-8", "replace")
+
+          _branches = []
+          def manifest_branches():
+              if not _branches:
+                  _branches.extend(json.loads(fetch(f"{GOOGLE}/kernel/manifest/+refs/heads?format=JSON").decode().split("\n", 1)[1]))
+              return list(_branches)
+
+          _seen = {}
+          def branch_info(manifest_branch):
+              """Version and KMI generation at the tip of what a manifest syncs, or None."""
+              if manifest_branch not in _seen:
+                  try:
+                      manifest = gitiles("kernel/manifest", manifest_branch, "default.xml")
+                      proj = re.search(r'<project[^>]*path="common"[^>]*>', manifest)
+                      rev = re.search(r'revision="([^"]+)"', proj.group(0)) if proj else None
+                      rev = (rev or re.search(r'<default[^>]*revision="([^"]+)"', manifest)).group(1)
+                      makefile = gitiles("kernel/common", rev, "Makefile")
+                      version = ".".join(re.search(rf"^{k} = (\d+)", makefile, re.M).group(1)
+                                         for k in ("VERSION", "PATCHLEVEL", "SUBLEVEL"))
+                      kmi = None
+                      for f in ("build.config.constants", "build.config.common"):
+                          try:
+                              m = re.search(r"^KMI_GENERATION=(\d+)", gitiles("kernel/common", rev, f), re.M)
+                          except Exception:
+                              m = None
+                          if m:
+                              kmi = int(m.group(1))
+                              break
+                      _seen[manifest_branch] = {"manifest": manifest_branch, "branch": rev, "version": version, "kmi": kmi}
+                  except Exception:
+                      _seen[manifest_branch] = None
+              return _seen[manifest_branch]
+
+          def pick_branch(fam, kmi, asked):
+              """Which of Google's branches to build for this family.
+
+              kmi is 'auto' or a generation number, asked is a full x.y.z or None.
+
+              The phone's drivers are built for one KMI generation and only load on a
+              kernel of that same generation. The -lts branch moves on to the next one
+              before any phone does: 6.12 -lts went to 7 while every release Google has
+              cut, and with it the Pixel 10, is on 6 - and a generation-7 kernel on
+              that phone is a bootloop. So "newest code" and "boots" are not always the
+              same branch: take -lts while it is on the wanted generation, otherwise
+              the newest dated release branch that is.
+              """
+              name = fam["kernel_version"]
+              lts, dated, want = wanted_gen(fam, kmi)
+
+              def releases(gen):
+                  seen_one = False
+                  for b in dated:
+                      i = branch_info(b)
+                      if not i or not i["kmi"]:
+                          if seen_one:
+                              return
+                          continue
+                      seen_one = True
+                      if i["kmi"] < gen:
+                          return
+                      if i["kmi"] == gen:
+                          yield i
+
+              if want is None:
+                  print(f"::error::{name}: could not read Google's branches to work out the KMI generation. "
+                        f"Nothing built - run it again.")
+                  sys.exit(1)
+
+              if lts and lts["kmi"] == want:
+                  ref = next(releases(want), None)
+                  return dict(lts, ref=ref["branch"] if ref else "", ref_exact="false")
+
+              src = None
+              if asked:
+                  src = next((i for i in releases(want) if i["version"] == asked), None)
+              src = src or next(releases(want), None)
+              if src:
+                  print(f"[i] {name}: -lts is on KMI generation {lts['kmi'] if lts else '?'}, "
+                        f"building {src['branch']} ({src['version']}) which is on {want}")
+                  return dict(src, ref=src["branch"], ref_exact="true")
+
+              have = sorted({i["kmi"] for i in map(branch_info, dated[:6]) if i and i["kmi"]} | ({lts["kmi"]} if lts else set()))
+              msg = f"{name}: no branch on KMI generation {want} (Google has {', '.join(map(str, have)) or 'none readable'})."
+              if len(selected) == 1 or not kmi.isdigit():
+                  print(f"::error::{msg}")
+                  sys.exit(1)
+              print(f"::warning::{msg} Using 'auto' for this family.")
+              return None
+
+          def requested(fam):
+              if req_lts.isdigit():
+                  return f'{fam["kver"]}.{int(req_lts)}'
+              if re.fullmatch(re.escape(fam["kver"]) + r"\.\d+", req_lts):
+                  return f'{fam["kver"]}.{int(req_lts.rsplit(".", 1)[1])}'
+              return None
+
+          req_all = req_lts.upper() == "ALL"
+
+          def wanted_gen(fam, kmi=None):
+              """The -lts branch info, the family's dated release branches (newest
+              first), and the KMI generation we build for (req_kmi, or the newest
+              Google has)."""
+              name = fam["kernel_version"]
+              lts = branch_info(f"common-{name}-lts")
+              try:
+                  dated = sorted((b for b in manifest_branches()
+                                  if re.fullmatch(rf"common-{re.escape(name)}-\d{{4}}-\d{{2}}", b)), reverse=True)
+              except Exception as e:
+                  print(f"::warning::could not list Google's release branches ({e})")
+                  dated = []
+              kmi = req_kmi if kmi is None else kmi
+              if kmi.isdigit():
+                  gen = int(kmi)
+              else:
+                  gen = next((i["kmi"] for i in map(branch_info, dated) if i and i["kmi"]), None)
+                  if gen is None and lts:
+                      gen = lts["kmi"]
+              return lts, dated, gen
+
+          def list_sources(fam):
+              """Every distinct sublevel to build for 'All': the -lts tip (when it is
+              on the wanted generation) plus each dated release branch on it, newest
+              first, deduped by version. A gen-7 kernel on a gen-6 phone bootloops,
+              so nothing off the wanted generation is ever added."""
+              lts, dated, gen = wanted_gen(fam)
+              on_gen, seen_gen = [], False
+              for b in dated:
+                  i = branch_info(b)
+                  if not i or not i["kmi"]:
+                      if seen_gen:
+                          break
+                      continue
+                  if i["kmi"] < gen:
+                      break
+                  if i["kmi"] == gen:
+                      seen_gen = True
+                      on_gen.append(i)
+              out, seen = [], set()
+              if lts and lts["kmi"] == gen:
+                  out.append(dict(lts, ref=on_gen[0]["branch"] if on_gen else "", ref_exact="false"))
+                  seen.add(lts["version"])
+              for i in on_gen:
+                  if i["version"] in seen:
+                      continue
+                  out.append(dict(i, ref=i["branch"], ref_exact="true"))
+                  seen.add(i["version"])
+              return out, gen
+
+          if not req_all and req_lts and req_lts.upper() != "LTS" and not any(requested(f) for f in selected):
+              print(f"::warning::gki_lts_version '{req_lts}' is not a sublevel of the selected family; building the branch tip instead")
+
+          include = []
+          for fam in selected:
+              if req_all:
+                  srcs, gen = list_sources(fam)
+                  if not srcs:
+                      print(f"::error::{fam['kernel_version']}: found no branch on KMI generation {gen} to build. Nothing built - run it again.")
+                      sys.exit(1)
+                  built = []
+                  for src in srcs:
+                      entry = dict(fam)
+                      entry["manifest_branch"] = src["manifest"]
+                      entry["gki_branch"] = src["branch"]
+                      entry["kmi_generation"] = str(src["kmi"] or "")
+                      entry["kmi_ref_branch"] = src["ref"]
+                      entry["kmi_ref_exact"] = src["ref_exact"]
+                      entry["lts_version"] = src["version"] or f'{fam["kver"]}-LTS'
+                      entry["follow_tip"] = "true" if src["ref_exact"] == "false" else "false"
+                      for r in roots:
+                          e = dict(entry)
+                          e["root_variant"] = r
+                          include.append(e)
+                      built.append(src["version"] or "tip")
+                  print(f"[i] {fam['kernel_version']}: building all {len(srcs)} sublevel(s) on KMI {gen}: {', '.join(built)}")
+                  continue
+              entry = dict(fam)
+              want = requested(fam)
+              src = pick_branch(fam, req_kmi, want) or pick_branch(fam, "auto", want)
+              entry["manifest_branch"] = src["manifest"]
+              entry["gki_branch"] = src["branch"]
+              entry["kmi_generation"] = str(src["kmi"] or "")
+              entry["kmi_ref_branch"] = src["ref"]
+              entry["kmi_ref_exact"] = src["ref_exact"]
+              tip = src["version"]
+              if want == tip:
+                  want = None
+              if want and tip and int(want.rsplit(".", 1)[1]) > int(tip.rsplit(".", 1)[1]):
+                  msg = f"{want} does not exist on {src['branch']}, which is at {tip}."
+                  if len(selected) == 1:
+                      print(f"::error::{msg} Use 'LTS' or a sublevel up to {tip.rsplit('.', 1)[1]}.")
+                      sys.exit(1)
+                  print(f"::warning::{msg} Building {tip} for this family.")
+                  want = None
+              if want:
+                  entry["lts_version"] = want
+                  entry["follow_tip"] = "false"
+              else:
+                  entry["lts_version"] = tip or f'{fam["kver"]}-LTS'
+                  entry["follow_tip"] = "true"
+              for r in roots:
+                  e = dict(entry)
+                  e["root_variant"] = r
+                  include.append(e)
+
+          if len(include) > 256:
+              print(f"::error::this selection makes {len(include)} jobs and GitHub caps a matrix at 256. Narrow it: one family, 'LTS' or a single sublevel, or fewer root variants.")
+              sys.exit(1)
+
+          matrix_json = json.dumps({"include": include})
+          print("Generated matrix:", matrix_json)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"matrix={matrix_json}\n")
+          EOF
+
+  build-all-versions-mosey:
+    name: "Build ${{ matrix.kernel_version }} (${{ matrix.lts_version }} | KMI ${{ matrix.kmi_generation }} | ${{ matrix.root_variant }} + Mosey)"
+    needs: generate-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
+    steps:
+      - name: Checkout WildKernels Fork Repository (for finasu_compat / bakasu_compat / susfs scripts)
+        uses: actions/checkout@v6
+
+      - name: Maximize Runner Disk Space
+        shell: bash
+        run: |
+          for junk in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
+            sudo rm -rf "$junk" &
+          done
+          sudo docker image prune --all --force >/dev/null 2>&1 &
+          wait
+          df -h
+
+      - name: Install Build Dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git git-lfs gnupg gperf \
+            libdw-dev libelf-dev libncurses5-dev libssl-dev libxml2-utils lz4 pahole \
+            python3 python3-pip rsync unzip wget xz-utils zip zstd \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          mkdir -p ~/bin
+          curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Restore Build Cache (${{ matrix.cache_type }})
+        if: ${{ inputs.use_cache }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/bazel
+            ~/.cache/ccache
+          key: wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            wildkernel-mosey-${{ matrix.kernel_version }}-${{ matrix.lts_version }}-${{ matrix.root_variant }}-
+            wildkernel-mosey-${{ matrix.kernel_version }}-
+
+      - name: Sync Google GKI Kernel Manifest (${{ matrix.manifest_branch }})
+        id: sync-kernel
+        shell: bash
+        run: |
+          mkdir -p kernel_workspace && cd kernel_workspace
+          repo init -u https://android.googlesource.com/kernel/manifest -b "${{ matrix.manifest_branch }}" --depth=1
+          for attempt in 1 2 3; do
+            repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::repo sync failed three times in a row - googlesource is not having a good day"
+              exit 1
+            fi
+            echo "::warning::repo sync attempt $attempt failed, trying again in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+
+          cd common
+          VERSION=$(grep -E '^VERSION = ' Makefile | awk '{print $3}')
+          PATCHLEVEL=$(grep -E '^PATCHLEVEL = ' Makefile | awk '{print $3}')
+          CURRENT_SUBLEVEL=$(grep -E '^SUBLEVEL = ' Makefile | awk '{print $3}')
+          REQ_LTS="${{ matrix.lts_version }}"
+
+          sublevel_commit() {
+            local want="$1" hit="" below="" c s
+            while read -r c; do
+              s="$(git show "$c:Makefile" 2>/dev/null | sed -n 's/^SUBLEVEL = //p' | head -n1)"
+              case "$s" in ''|*[!0-9]*) continue ;; esac
+              if [ "$s" -eq "$want" ]; then
+                hit="$c"
+              elif [ "$s" -lt "$want" ]; then
+                below=1
+                break
+              fi
+            done < <(git log --first-parent --format=%H -- Makefile)
+            if [ -n "$below" ] || [ "$(git rev-parse --is-shallow-repository)" = "false" ]; then
+              echo "$hit"
+              return 0
+            fi
+            return 1
+          }
+
+          if [ "${{ matrix.follow_tip }}" != "true" ]; then
+            TARGET_SUBLEVEL="${REQ_LTS##*.}"
+            case "$TARGET_SUBLEVEL" in
+              ''|*[!0-9]*) echo "::error::can't read a sublevel out of '$REQ_LTS'"; exit 1 ;;
+            esac
+            if [ "$TARGET_SUBLEVEL" -gt "$CURRENT_SUBLEVEL" ]; then
+              echo "::error::${VERSION}.${PATCHLEVEL}.${TARGET_SUBLEVEL} does not exist yet: ${{ matrix.manifest_branch }} is at ${VERSION}.${PATCHLEVEL}.${CURRENT_SUBLEVEL}. Use 'LTS' or a sublevel up to ${CURRENT_SUBLEVEL}."
+              exit 1
+            fi
+            if [ "$TARGET_SUBLEVEL" -lt "$CURRENT_SUBLEVEL" ]; then
+              REMOTE="$(git remote | head -n1)"
+              COMMON_REV="$(cd .. && repo forall common -c 'echo "$REPO_RREV"' 2>/dev/null | head -n1 || true)"
+              [ -n "$COMMON_REV" ] || COMMON_REV="${{ matrix.manifest_branch }}"
+              COMMON_REV="${COMMON_REV#common-}"
+              MATCH_COMMIT=""
+              for depth in have 300 1500 6000 all; do
+                case "$depth" in
+                  have) ;;
+                  all)  git fetch -q --unshallow "${REMOTE:-aosp}" "$COMMON_REV" || true ;;
+                  *)    git fetch -q --depth="$depth" "${REMOTE:-aosp}" "$COMMON_REV" || true ;;
+                esac
+                if MATCH_COMMIT="$(sublevel_commit "$TARGET_SUBLEVEL")"; then
+                  break
+                fi
+              done
+              if [ -z "$MATCH_COMMIT" ]; then
+                echo "::error::no commit on $COMMON_REV carries ${VERSION}.${PATCHLEVEL}.${TARGET_SUBLEVEL} (the branch may have started later than that)"
+                exit 1
+              fi
+              echo "[+] ${VERSION}.${PATCHLEVEL}.${TARGET_SUBLEVEL} -> $(git log -1 --format='%h %s' "$MATCH_COMMIT")"
+              git checkout -q "$MATCH_COMMIT"
+              CURRENT_SUBLEVEL=$(grep -E '^SUBLEVEL = ' Makefile | awk '{print $3}')
+              if [ "$CURRENT_SUBLEVEL" != "$TARGET_SUBLEVEL" ]; then
+                echo "::error::checked out $MATCH_COMMIT but its Makefile says SUBLEVEL=$CURRENT_SUBLEVEL, not $TARGET_SUBLEVEL"
+                exit 1
+              fi
+            fi
+          fi
+
+          RESOLVED_KVER="${VERSION}.${PATCHLEVEL}.${CURRENT_SUBLEVEL}"
+          if [ "$REQ_LTS" != "$RESOLVED_KVER" ]; then
+            echo "::notice::job name says $REQ_LTS, the tree that was synced is $RESOLVED_KVER - the artifacts carry the real one"
+          fi
+
+          KMI_GEN="$(sed -n 's/^KMI_GENERATION=//p' build.config.constants build.config.common 2>/dev/null | head -n1)"
+          WANT_KMI="${{ matrix.kmi_generation }}"
+          if [ -n "$WANT_KMI" ] && [ "$KMI_GEN" != "$WANT_KMI" ]; then
+            echo "::error::${RESOLVED_KVER} on ${{ matrix.gki_branch }} is KMI generation ${KMI_GEN:-unknown}, this run is for generation ${WANT_KMI}. An older sublevel can sit on an older generation: pick one from this generation or set kmi_generation to match the phone."
+            exit 1
+          fi
+          BRANCH_TAG="$(sed -n 's/^BRANCH=//p' build.config.constants build.config.common 2>/dev/null | head -n1)"
+          KMI_TAG="${BRANCH_TAG%-*}-${KMI_GEN}"
+
+          echo "resolved_kver=${RESOLVED_KVER}" >> "$GITHUB_OUTPUT"
+          echo "resolved_sublevel=${CURRENT_SUBLEVEL}" >> "$GITHUB_OUTPUT"
+          echo "kmi_generation=${KMI_GEN}" >> "$GITHUB_OUTPUT"
+          echo "kmi_tag=${KMI_TAG}" >> "$GITHUB_OUTPUT"
+          echo "[*] Building kernel version: ${RESOLVED_KVER} (${{ matrix.gki_branch }}, KMI ${KMI_TAG})"
+
+      - name: Fetch WildKernels Patches, SUSFS (${{ matrix.susfs_branch }}), and Mosey Extended
+        shell: bash
+        run: |
+          cd kernel_workspace
+          V_WILD="$GITHUB_WORKSPACE/sources/wild_patches"
+          if [ -d "$V_WILD" ]; then
+            echo "[+] Using vendored wild_patches from repo"
+            mkdir -p wild_patches && cp -a "$V_WILD/." wild_patches/
+          else
+            git clone --depth=1 https://github.com/WildKernels/kernel_patches.git wild_patches
+          fi
+          V_SUSFS="$GITHUB_WORKSPACE/sources/susfs4ksu"
+          SUSFS_KPATCH="50_add_susfs_in_${{ matrix.susfs_branch }}.patch"
+          if [ "${{ matrix.root_variant }}" = "FullHouse" ] && [ -f "$V_SUSFS/kernel_patches/$SUSFS_KPATCH" ]; then
+            echo "[+] Using vendored susfs4ksu from repo (FinaSU-pinned v2.3.0, $SUSFS_KPATCH)"
+            rm -rf susfs4ksu && cp -a "$V_SUSFS" susfs4ksu
+          else
+            if ! git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu; then
+              git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://github.com/ShirkNeko/susfs4ksu.git susfs4ksu || { echo "::error::susfs4ksu would not clone from either mirror"; exit 1; }
+            fi
+            case "${{ matrix.susfs_branch }}" in
+              gki-android14-6.1)  SUSFS_PIN="b57ed1998b82c4e3a2a81cdbf11172a560979c40" ;;
+              gki-android15-6.6)  SUSFS_PIN="4a4cb1be85a4694372d3efb9420de69982eac29a" ;;
+              gki-android16-6.12) SUSFS_PIN="9c9f19d8395693327c78df36569b44e94c187b8a" ;;
+              *)                  SUSFS_PIN="" ;;
+            esac
+            if [ "${{ matrix.root_variant }}" = "FullHouse" ] && [ -d susfs4ksu/.git ] && [ -n "$SUSFS_PIN" ]; then
+              git -C susfs4ksu fetch --unshallow 2>/dev/null || git -C susfs4ksu fetch --depth=100 origin "${{ matrix.susfs_branch }}" 2>/dev/null || true
+              if git -C susfs4ksu checkout -q "$SUSFS_PIN" 2>/dev/null; then
+                echo "[+] SUSFS pinned to FinaSU-compatible commit ${SUSFS_PIN:0:10}"
+              else
+                echo "::error::could not pin SUSFS to $SUSFS_PIN - FinaSU on branch-tip susfs is a bootloop risk, not a warning"
+                exit 1
+              fi
+            fi
+          fi
+          git clone --depth=1 https://github.com/thelok1s/mosey-extended.git mosey_extended \
+            || echo "::warning::mosey-extended would not clone - no later step reads it, carrying on"
+
+      - name: Integrate FullHouse core (${{ inputs.core }})
+        shell: bash
+        env:
+          FH_CORE: ${{ inputs.core }}
+          FH_ROOT_IN: ${{ inputs.fh_root }}
+          FH_TOKEN: ${{ secrets.FULLHOUSE_TOKEN }}
+        run: |
+          cd kernel_workspace
+          DRIVERS_DIR="common/drivers"
+          rm -rf "$DRIVERS_DIR/kernelsu" FullHouse
+
+          REPO="${FH_CORE%%@*}"
+          REF=""
+          case "$FH_CORE" in *@*) REF="${FH_CORE#*@}" ;; esac
+          URL="https://github.com/${REPO}.git"
+          AUTH=()
+          if [ -n "$FH_TOKEN" ]; then
+            AUTH=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FH_TOKEN" | base64 -w0)")
+          fi
+          echo "[+] Cloning FullHouse core ${REPO}${REF:+ @ $REF}"
+          git "${AUTH[@]}" clone "$URL" FullHouse || { echo "::error::could not clone $URL (private? add the FULLHOUSE_TOKEN secret)"; exit 1; }
+          if [ -n "$REF" ]; then
+            git -C FullHouse checkout -q "$REF" || { echo "::error::ref '$REF' not found in $REPO"; exit 1; }
+          fi
+          echo "[+] FullHouse core @ $(git -C FullHouse rev-parse --short HEAD) ($(git -C FullHouse rev-list --count HEAD) commits)"
+          git -C FullHouse rev-parse HEAD > "$GITHUB_WORKSPACE/kernel_workspace/fullhouse_commit.txt"
+
+          KB="FullHouse/kernel/Kbuild"
+          [ -f "$KB" ] || { echo "::error::$KB missing - is '$REPO' really the FullHouse core fork?"; exit 1; }
+          grep -q '^KSU_MANAGER_PACKAGE := ca.devdcs.fullhouse$' "$KB" || { echo "::error::Kbuild does not lock the manager to ca.devdcs.fullhouse"; exit 1; }
+          grep -q '^KSU_EXPECTED_HASH := [0-9a-f]\{64\}$' "$KB" || { echo "::error::Kbuild has no manager key hash"; exit 1; }
+          grep -q '^KSU_EXPECTED_HASH2 := [0-9a-f]\{64\}$' "$KB" || { echo "::error::Kbuild has no backup key hash"; exit 1; }
+          sed -i "s|^FH_ROOT := .*|FH_ROOT := ${FH_ROOT_IN}|" "$KB"
+          grep -q "^FH_ROOT := ${FH_ROOT_IN}$" "$KB" || { echo "::error::could not set FH_ROOT"; exit 1; }
+          echo "[+] Manager lock: ca.devdcs.fullhouse, key $(sed -n 's/^KSU_EXPECTED_SIZE := //p' "$KB") + backup $(sed -n 's/^KSU_EXPECTED_SIZE2 := //p' "$KB")"
+          echo "[+] Root folder: ${FH_ROOT_IN}"
+
+          REL_KERNEL="$(realpath --relative-to="$DRIVERS_DIR" "$PWD/FullHouse/kernel")"
+          ln -s "$REL_KERNEL" "$DRIVERS_DIR/kernelsu"
+          echo "[+] Linked $DRIVERS_DIR/kernelsu -> $REL_KERNEL"
+
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' "$DRIVERS_DIR/Makefile" || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVERS_DIR/Makefile"
+
+          if [ -f "$DRIVERS_DIR/Kconfig" ] && ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVERS_DIR/Kconfig"; then
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVERS_DIR/Kconfig"
+          fi
+
+      - name: Apply SUSFS (${{ matrix.susfs_branch }}) & Regular WildKernels Feature Patches
+        shell: bash
+        env:
+          SUSFS_REF: ${{ inputs.susfs_ref }}
+        run: |
+          cd kernel_workspace
+          PATCH_DIR="$GITHUB_WORKSPACE/kernel_workspace/wild_patches"
+          SUSFS_DIR="$GITHUB_WORKSPACE/kernel_workspace/susfs4ksu"
+          KVER_SHORT="${{ matrix.kver }}"
+          SUBLEVEL="${{ steps.sync-kernel.outputs.resolved_sublevel }}"
+
+          pushd common >/dev/null
+          case "${{ inputs.security_patches }}" in
+            latest-cve)
+              echo "[+] security_patches=latest-cve: topping up with post-release stable CVE fixes..."
+              git config user.email "ci@local" 2>/dev/null || true
+              git config user.name "ci" 2>/dev/null || true
+              KVER="$(make -s kernelversion 2>/dev/null || true)"
+              SERIES="$(echo "$KVER" | cut -d. -f1-2)"
+              OUTD="$GITHUB_WORKSPACE/cve-out"; mkdir -p "$OUTD"
+              OKF="$OUTD/cve-applied.txt"; SKF="$OUTD/cve-skipped.txt"; : > "$OKF"; : > "$SKF"
+              STABLE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
+              if git fetch --no-tags --depth=400 "$STABLE" "linux-${SERIES}.y:refs/cve_tip" "refs/tags/v${KVER}:refs/tags/v${KVER}" 2>/dev/null; then
+                for d in 800 1600 3200; do
+                  git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null && break
+                  git fetch --no-tags --deepen="$d" "$STABLE" "linux-${SERIES}.y:refs/cve_tip" 2>/dev/null || break
+                done
+                if git merge-base --is-ancestor "v${KVER}" refs/cve_tip 2>/dev/null; then
+                  mapfile -t SHAS < <(git rev-list --reverse "v${KVER}..refs/cve_tip" 2>/dev/null)
+                  echo "[i] ${SERIES}: ${#SHAS[@]} post-${KVER} stable commits to try"
+                  for sha in "${SHAS[@]}"; do
+                    subj="$(git log -1 --format='%s' "$sha" 2>/dev/null || true)"
+                    if git format-patch -1 --stdout "$sha" 2>/dev/null | git am --3way >/dev/null 2>&1; then
+                      echo "$sha  $subj" >> "$OKF"
+                    else
+                      git am --abort >/dev/null 2>&1 || true
+                      echo "$sha  $subj" >> "$SKF"
+                    fi
+                  done
+                  echo "[+] latest-cve: applied $(wc -l < "$OKF" | tr -d ' '), skipped $(wc -l < "$SKF" | tr -d ' ') (lists in cve-out/)"
+                else
+                  echo "::warning::latest-cve: base tag v${KVER} not reachable in the synced tree; skipping CVE top-up (monthly base is unchanged)"
+                fi
+              else
+                echo "::warning::latest-cve: could not fetch the stable tree for ${SERIES}; skipping CVE top-up"
+              fi
+              ;;
+            none)
+              echo "[i] security_patches=none: building the base exactly as pinned"
+              ;;
+            *)
+              echo "[i] security_patches=monthly: latest tagged GKI/LTS base carries the Android monthly CVE set"
+              ;;
+          esac
+          popd >/dev/null
+
+          if [ "${{ matrix.root_variant }}" != "KowSU" ]; then
+            if [ -n "$SUSFS_REF" ]; then
+              if [ -d "$SUSFS_DIR/.git" ]; then
+                if git -C "$SUSFS_DIR" fetch --depth=1 origin "$SUSFS_REF" 2>/dev/null; then
+                  SUSFS_WANT="FETCH_HEAD"
+                else
+                  git -C "$SUSFS_DIR" fetch --unshallow origin 2>/dev/null || git -C "$SUSFS_DIR" fetch origin
+                  SUSFS_WANT="$SUSFS_REF"
+                fi
+                SUSFS_COMMIT="$(git -C "$SUSFS_DIR" rev-parse -q --verify "${SUSFS_WANT}^{commit}" 2>/dev/null || true)"
+                if [ -z "$SUSFS_COMMIT" ]; then
+                  echo "::error::susfs_ref '$SUSFS_REF' not resolvable in susfs4ksu"
+                  exit 1
+                fi
+                git -C "$SUSFS_DIR" checkout -q "$SUSFS_COMMIT"
+                echo "[+] SUSFS pinned to $SUSFS_REF (${SUSFS_COMMIT:0:10})"
+              else
+                echo "::warning::susfs_ref set but susfs4ksu is vendored (no .git) - ref ignored"
+              fi
+            fi
+            { git -C "$SUSFS_DIR" rev-parse HEAD 2>/dev/null || echo "vendored sources/susfs4ksu"; } > "$GITHUB_WORKSPACE/kernel_workspace/susfs_commit.txt"
+
+            SUSFS_PATCH="$SUSFS_DIR/kernel_patches/50_add_susfs_in_${{ matrix.susfs_branch }}.patch"
+            if [ ! -f "$SUSFS_PATCH" ]; then
+              echo "::error::SUSFS: no kernel patch for ${{ matrix.susfs_branch }} (expected $(basename "$SUSFS_PATCH"))"
+              exit 1
+            fi
+            echo "[+] Copying SUSFS fs/ and include/linux/ sources..."
+            cp -rf "$SUSFS_DIR/kernel_patches/fs/"* common/fs/
+            cp -rf "$SUSFS_DIR/kernel_patches/include/linux/"* common/include/linux/
+
+            case "${{ matrix.root_variant }}" in
+              KernelSU)
+                for kp in "$SUSFS_DIR"/kernel_patches/KernelSU/*.patch; do
+                  [ -f "$kp" ] || continue
+                  echo "[+] KernelSU driver glue: $(basename "$kp")"
+                  if ! (cd KernelSU && patch -p1 --forward --dry-run < "$kp" >/dev/null && patch -p1 --forward < "$kp"); then
+                    echo "::error::$(basename "$kp") does not fit current KernelSU main - pin susfs_ref to a susfs4ksu commit that still matches the driver"
+                    exit 1
+                  fi
+                done
+                ;;
+              BakaSU)
+                SUSFS_DIR="$SUSFS_DIR" bash "$GITHUB_WORKSPACE/.github/actions/susfs/bakasu_compat/apply.sh" BakaSU "${{ matrix.kernel_version }}" "${SUBLEVEL}"
+                ;;
+              *)
+                echo "[+] ${{ matrix.root_variant }}: native SUSFS, kernel-side 50_add only"
+                ;;
+            esac
+
+            cd common
+
+            echo "[+] Applying $(basename "$SUSFS_PATCH")"
+            if ! patch -p1 --forward --dry-run < "$SUSFS_PATCH" >/dev/null; then
+              echo "::error::$(basename "$SUSFS_PATCH") does not fit this tree (${{ matrix.gki_branch }}, sublevel $SUBLEVEL) - build the LTS tip or pin susfs_ref"
+              exit 1
+            fi
+            patch -p1 --forward < "$SUSFS_PATCH"
+
+          else
+            echo "::warning::KowSU has no SUSFS glue in its driver - building without SUSFS (this is not the susfs build you're looking for)"
+            cd common
+          fi
+
+          U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch"
+          [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
+          LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
+          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
+            echo "::warning::tolerated patches left rejects behind:"
+            printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
+          fi
+
+          echo "[+] Integrating Baseband Guard (BBG)..."
+          BV="$GITHUB_WORKSPACE/sources/baseband-guard"
+          if [ -d "$BV" ]; then
+            echo "[+] Using vendored Baseband-guard from repo (pinned)"
+            rm -rf Baseband-guard security/baseband-guard
+            cp -a "$BV" Baseband-guard
+            git -C Baseband-guard init -q 2>/dev/null || true
+            git -C Baseband-guard remote add origin https://github.com/vc-teahouse/Baseband-guard 2>/dev/null || true
+            ln -sfn ../Baseband-guard security/baseband-guard
+            grep -q 'baseband-guard/' security/Makefile || \
+              printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
+            grep -q 'security/baseband-guard/Kconfig' security/Kconfig || \
+              sed -i 's#^source "security/keys/Kconfig"#&\nsource "security/baseband-guard/Kconfig"#' security/Kconfig
+            if [ -f security/baseband-guard/baseband_guard.c ] && grep -q 'security/baseband-guard/Kconfig' security/Kconfig; then
+              echo "[+] Baseband-guard wired (sources + Kconfig/Makefile)"
+            else
+              echo "::error::Baseband-guard could not be wired into security/"
+              exit 1
+            fi
+          else
+            curl -fLSs --retry 3 https://github.com/vc-teahouse/Baseband-guard/raw/028ff7fd509e2104596da7cc1ef8e6ce2a0c9082/setup.sh | bash || true
+          fi
+          if [ -d security/baseband-guard ]; then
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+            DEF="arch/arm64/configs/gki_defconfig"
+            if grep -q '^CONFIG_LSM=' "$DEF" && ! grep -q '^CONFIG_LSM=.*baseband_guard' "$DEF"; then
+              sed -i 's/^\(CONFIG_LSM="[^"]*\)selinux/\1selinux,baseband_guard/' "$DEF"
+            fi
+            grep -q baseband_guard security/Kconfig \
+              && echo "[+] baseband_guard added to CONFIG_LSM default" \
+              || echo "::warning::BBG: could not add baseband_guard to CONFIG_LSM"
+          fi
+
+          echo "[+] Integrating NV write guard (nv_guard LSM)..."
+          NVD="$GITHUB_WORKSPACE/kernel-patches/nv_guard"
+          if [ ! -f security/nv_guard/nv_guard.c ] && [ -f "$NVD/nv_guard.c" ]; then
+            mkdir -p security/nv_guard
+            cp "$NVD/nv_guard.c" "$NVD/Kconfig" "$NVD/Makefile" security/nv_guard/
+            echo "[+] nv_guard sources copied into security/nv_guard/"
+          fi
+          if [ -f security/nv_guard/nv_guard.c ]; then
+            grep -q 'security/nv_guard/Kconfig' security/Kconfig || \
+              sed -i 's#^source "security/keys/Kconfig"#&\nsource "security/nv_guard/Kconfig"#' security/Kconfig
+            grep -q 'nv_guard/' security/Makefile || \
+              printf 'obj-$(CONFIG_NV_WRITE_GUARD) += nv_guard/\n' >> security/Makefile
+            DEF="arch/arm64/configs/gki_defconfig"
+            grep -q '^CONFIG_NV_WRITE_GUARD=y' "$DEF" || echo 'CONFIG_NV_WRITE_GUARD=y' >> "$DEF"
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /nv_guard/! s/selinux/selinux,nv_guard/ } }' security/Kconfig
+            if grep -q '^CONFIG_LSM=' "$DEF" && ! grep -q '^CONFIG_LSM=.*nv_guard' "$DEF"; then
+              sed -i 's/^\(CONFIG_LSM="[^"]*\)selinux/\1selinux,nv_guard/' "$DEF"
+            fi
+            echo "[+] nv_guard wired (sources + Kconfig/Makefile + CONFIG_LSM)"
+          else
+            echo "::warning::nv_write_guard requested but kernel-patches/nv_guard sources not found; skipping"
+          fi
+
+          if [ -d security/baseband-guard ] || [ -f security/nv_guard/nv_guard.c ]; then
+            if ! sh "$GITHUB_WORKSPACE/kernel-patches/lsm-slots/add-lsm-slots.sh" .; then
+              echo "::error::could not reserve LSM slots for Baseband-guard / nv_guard"
+              exit 1
+            fi
+          fi
+
+          echo "[+] Applying USB hardening switches (deny_new_usb + deny_usb_gadget)..."
+          USBD="$GITHUB_WORKSPACE/kernel-patches/usb-hardening"
+          if [ -d "$USBD" ]; then
+            for p in "$USBD"/0001-usb-core-add-deny_new_usb-sysctl.patch \
+                     "$USBD"/0002-usb-gadget-add-deny_usb_gadget-sysctl.patch; do
+              [ -f "$p" ] || { echo "::error::USB hardening: missing $(basename "$p")"; exit 1; }
+              if patch -p1 -N -s --fuzz=3 --dry-run -i "$p" >/dev/null 2>&1; then
+                patch -p1 -N -s --fuzz=3 --no-backup-if-mismatch -i "$p"
+                echo "[+] applied $(basename "$p")"
+              else
+                echo "::error::USB hardening patch did not apply cleanly: $(basename "$p")"
+                exit 1
+              fi
+            done
+            echo "[+] USB hardening switches in place"
+          else
+            echo "::error::USB hardening requested but kernel-patches/usb-hardening not found"
+            exit 1
+          fi
+
+          echo "[+] Applying @Dev_DcS kernel hardening config..."
+          DEF="arch/arm64/configs/gki_defconfig"
+          grep -q '^CONFIG_ZERO_CALL_USED_REGS=y'   "$DEF" || echo 'CONFIG_ZERO_CALL_USED_REGS=y'   >> "$DEF"
+          grep -q '^CONFIG_SECURITY_DMESG_RESTRICT=y' "$DEF" || echo 'CONFIG_SECURITY_DMESG_RESTRICT=y' >> "$DEF"
+          case "${{ matrix.kernel_version }}" in
+            android15-6.6|android16-6.12)
+              grep -q '^CONFIG_LIST_HARDENED=y' "$DEF" || echo 'CONFIG_LIST_HARDENED=y' >> "$DEF"
+              ;;
+            *)
+              echo "[i] LIST_HARDENED skipped on ${{ matrix.kernel_version }} (6.6+ only)"
+              ;;
+          esac
+          echo "[+] hardening config appended"
+
+          echo "[+] Applying TracerPid leak fix (hide_tracerpid)..."
+          TPP="$GITHUB_WORKSPACE/kernel-patches/hardening/0001-proc-hide-tracerpid.patch"
+          if [ -f "$TPP" ]; then
+            if patch -p1 -N -s --fuzz=3 --dry-run -i "$TPP" >/dev/null 2>&1; then
+              patch -p1 -N -s --fuzz=3 --no-backup-if-mismatch -i "$TPP"
+              echo "[+] TracerPid fix applied"
+            else
+              echo "::error::TracerPid patch did not apply cleanly"
+              exit 1
+            fi
+          else
+            echo "::error::TracerPid fix requested but patch not found"
+            exit 1
+          fi
+
+          echo "[+] Applying /proc/net/unix manager-socket hider (proc-hide)..."
+          PNU="$GITHUB_WORKSPACE/kernel-patches/proc-hide/0001-proc-net-unix-hide-manager-socket.patch"
+          if [ -f "$PNU" ]; then
+            if patch -p1 -N -s --fuzz=3 --dry-run -i "$PNU" >/dev/null 2>&1; then
+              patch -p1 -N -s --fuzz=3 --no-backup-if-mismatch -i "$PNU"
+              echo "[+] proc-hide applied (inert until net.hide_manager_socket=1)"
+            else
+              echo "::error::proc-hide patch did not apply cleanly"
+              exit 1
+            fi
+          else
+            echo "::error::proc-hide requested but patch not found"
+            exit 1
+          fi
+
+          echo "[+] Integrating boot-state concealment (devdcs_bootstate)..."
+          BSD="$GITHUB_WORKSPACE/kernel-patches/bootstate-spoof"
+          if [ -f "$BSD/devdcs_bootstate.c" ]; then
+            cp -f "$BSD/devdcs_bootstate.c" init/devdcs_bootstate.c
+            cp -f "$BSD/Kconfig" Kconfig.devdcs_bootstate
+            grep -q 'Kconfig.devdcs_bootstate' Kconfig || \
+              echo 'source "Kconfig.devdcs_bootstate"' >> Kconfig
+            grep -q 'devdcs_bootstate\.o' init/Makefile || \
+              printf 'obj-$(CONFIG_DEVDCS_BOOTSTATE_SPOOF) += devdcs_bootstate.o\n' >> init/Makefile
+            echo "[+] devdcs_bootstate wired (source + Kconfig + Makefile)"
+            if [ "${{ inputs.enable_bootstate_spoof }}" = "true" ]; then
+              DEF="arch/arm64/configs/gki_defconfig"
+              grep -q '^CONFIG_DEVDCS_BOOTSTATE_SPOOF=y' "$DEF" || echo 'CONFIG_DEVDCS_BOOTSTATE_SPOOF=y' >> "$DEF"
+              echo "[!] boot-state spoof ON - presentation only; boot-test, and pair with a keybox for hardware attestation"
+            else
+              echo "[i] boot-state spoof built but OFF (set enable_bootstate_spoof=true to enable)"
+            fi
+          else
+            echo "::warning::bootstate-spoof sources not found; skipping"
+          fi
+
+          echo "[+] Applying NTSync for ${{ matrix.kernel_version }}..."
+          NT="$PATCH_DIR/common/ntsync"
+          if [ "${{ matrix.kernel_version }}" = "android16-6.12" ]; then
+            rm -f include/uapi/linux/ntsync.h drivers/misc/ntsync.c
+          fi
+          COMPAT="$NT/ntsync_compat_${{ matrix.kernel_version }}.patch"
+          if [ -f "$COMPAT" ]; then patch -p1 --forward --fuzz=3 < "$COMPAT" || true; else echo "::warning::NTSync: compat patch not found ($COMPAT)"; fi
+          if [ -f "$NT/ntsync_base.patch" ]; then patch -p1 --forward --fuzz=3 < "$NT/ntsync_base.patch" || true; else echo "::warning::NTSync: ntsync_base.patch not found"; fi
+
+          echo "[+] Applying Networking patches for ${KVER_SHORT}..."
+          find "$PATCH_DIR/common" -path "*${KVER_SHORT}*" -name "*bbr*.patch" -exec sh -c 'patch -p1 --forward --fuzz=3 < "$1" || true' _ {} \;
+
+          if [ "${{ inputs.enable_droidspaces }}" = "true" ]; then
+            echo "[+] Applying DroidSpaces-OSS kernel patches..."
+            DSP="$PATCH_DIR/common/droidspaces"
+
+            apply_dsp_soft() {
+              f="$1"; label="$2"
+              if [ ! -f "$f" ]; then echo "::warning::DroidSpaces: $label patch not found ($f)"; return; fi
+              if patch -p1 -N -s --dry-run -i "$f" >/dev/null 2>&1; then
+                patch -p1 -N -s --no-backup-if-mismatch -i "$f"; echo "  [ok]   $label"
+              else
+                echo "::warning::DroidSpaces: $label did not apply on ${{ matrix.kernel_version }}; skipped"
+              fi
+            }
+            apply_dsp_soft "$DSP/0001-Return-ghost-task-if-task-is-null-and-is-requested-b.patch" "ghost-task pid.c guard"
+            apply_dsp_soft "$DSP/0001-Guard-USER_NS-for-non-root-users.patch" "USER_NS non-root guard"
+            apply_dsp_soft "$DSP/export_ipc_ns_for_rust_binder.patch" "export ipc_ns for rust binder (6.12 rust_binder.ko)"
+
+            case "$KVER_SHORT" in
+              6.12|6.13|6.14|6.15) KABI="$DSP/fix_sysvipc_kabi_a16-6.12.patch"; SLOTS="gendwarfksyms __kabi_ignored unions" ;;
+              *)                   KABI="$DSP/fix_sysvipc_kabi_6_7_8.patch";    SLOTS="ANDROID_KABI reserved slots 6/7/8" ;;
+            esac
+            echo "[+] SysV IPC: relocating sysvsem/sysvshm ($SLOTS) for ${KVER_SHORT}..."
+            if [ ! -f "$KABI" ]; then
+              echo "::error::DroidSpaces: SysV IPC kABI patch missing ($KABI)"; exit 1
+            fi
+            if ! patch -p1 -N --fuzz=3 --dry-run -i "$KABI" >/dev/null 2>&1; then
+              echo "::error::DroidSpaces: $(basename "$KABI") does not apply on ${{ matrix.kernel_version }} - refusing to enable CONFIG_SYSVIPC without the kABI relocation (would bootloop). Check the ANDROID_KABI reserved slots are still free in task_struct."
+              exit 1
+            fi
+            patch -p1 -N --fuzz=3 --no-backup-if-mismatch -i "$KABI"
+            echo "  [ok]   SysV IPC kABI relocation applied (task_struct CRC unchanged)"
+          fi
+
+          if [ "${{ inputs.enable_performance }}" = "true" ]; then
+            echo "[+] Applying WildKernels performance patches..."
+            for name in \
+              add_timeout_wakelocks_globally adjust_cpu_scan_order \
+              avoid_extra_s2idle_wake_attempts clear_page_16bytes_align \
+              disable_cache_hot_buddy f2fs_enlarge_min_fsync_blocks \
+              f2fs_reduce_congestion file_struct_8bytes_align \
+              increase_ext4_default_commit_age increase_sk_mem_packets \
+              int_sqrt mem_opt_prefetch minimise_wakeup_time optimise_memcmp \
+              optimized_mem_operations reduce_cache_pressure reduce_freeze_timeout \
+              reduce_gc_thread_sleep_time reduce_pci_pme_wakeups \
+              use_unlikely_wrap_cpufreq; do
+              p="$PATCH_DIR/common/${name}.patch"
+              [ -f "$p" ] || continue
+              if patch -p1 -N -s --dry-run -i "$p" >/dev/null 2>&1; then
+                patch -p1 -N -s --no-backup-if-mismatch -i "$p"
+                echo "  [ok]   $name"
+              else
+                echo "  [skip] $name (doesn't apply on ${{ matrix.kernel_version }})"
+              fi
+            done
+          fi
+
+          if [ "${{ inputs.allow_version_mismatch }}" = "true" ] && [ -f kernel/module/version.c ]; then
+            echo "[+] Applying Module Check Bypass..."
+            sed -i 's/return 0;/return 1;/g' kernel/module/version.c || true
+          fi
+
+          LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
+          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
+            echo "::warning::tolerated patches left rejects behind:"
+            printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
+          fi
+
+      - name: Build Hybrid Mount VFS into the kernel (CONFIG_HYBRIDMOUNT=y)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd kernel_workspace
+          HM_TAG="$(gh api repos/Hybrid-Mount/meta-hybrid_mount/releases/latest --jq .tag_name 2>/dev/null || true)"
+          rm -rf hybrid_mount
+          if [ -n "$HM_TAG" ] && git clone --depth=1 -b "$HM_TAG" https://github.com/Hybrid-Mount/meta-hybrid_mount.git hybrid_mount 2>/dev/null; then
+            echo "[+] Hybrid Mount sources @ release $HM_TAG"
+          else
+            git clone --depth=1 https://github.com/Hybrid-Mount/meta-hybrid_mount.git hybrid_mount || { echo "::error::could not fetch Hybrid Mount"; exit 1; }
+            echo "::warning::Hybrid Mount: no release tag resolved, using the default branch tip"
+          fi
+          SETUP="hybrid_mount/module/vfs/setup.sh"
+          [ -f "$SETUP" ] || { echo "::error::$SETUP missing - upstream layout changed"; exit 1; }
+          sh "$SETUP"
+          [ -f common/fs/hybridmount/hybridmount.c ] || { echo "::error::Hybrid Mount sources did not land in common/fs/hybridmount"; exit 1; }
+          echo "${HM_TAG:-tip} $(git -C hybrid_mount rev-parse --short HEAD)" > hybridmount_ref.txt
+
+      - name: Prepare Mosey wonder driver source (out-of-tree, cfg80211-only)
+
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/mosey_src"
+          rm -rf "$SRC"; mkdir -p "$SRC"
+
+          cp "$GITHUB_WORKSPACE/mosey/Kbuild" "$GITHUB_WORKSPACE/mosey/wonder_mosey_wild.c" "$SRC/"
+
+      - name: Apply shell->su SELinux hide patch (@Dev_DcS)
+        shell: bash
+        run: |
+          APPLY="$GITHUB_WORKSPACE/Construction_Site/KernelStuff/selinux_hide_shell_su/apply.sh"
+          if [ ! -f "$APPLY" ]; then
+            echo "::error::hide_shell_su is on but $APPLY is missing - commit Construction_Site/KernelStuff/selinux_hide_shell_su/"
+            exit 1
+          fi
+          bash "$APPLY" "$GITHUB_WORKSPACE/kernel_workspace/common"
+
+      - name: Configure Kernel (`gki_defconfig` & Kleaf Protected Exports for ${{ matrix.kernel_version }})
+        shell: bash
+        env:
+          CUSTOM_KERNEL_NAME: ${{ inputs.kernel_name }}
+        run: |
+          cd kernel_workspace/common
+          : > .scmversion 2>/dev/null || true
+          DEFCONFIG="arch/arm64/configs/gki_defconfig"
+
+          set_kconfig() {
+            local key="$1"
+            local val="$2"
+            sed -i "/^${key}=/d" "$DEFCONFIG"
+            sed -i "/^# ${key} is not set/d" "$DEFCONFIG"
+            if [ "$val" = "n" ]; then
+              echo "# ${key} is not set" >> "$DEFCONFIG"
+            else
+              echo "${key}=${val}" >> "$DEFCONFIG"
+            fi
+          }
+
+          if [ -f scripts/setlocalversion ]; then
+            sed -i 's/-maybe-dirty//g; s/-dirty//g' scripts/setlocalversion
+          fi
+          sed -i 's/-maybe-dirty//g' ../build/kernel/kleaf/impl/stamp.bzl 2>/dev/null || true
+          set_kconfig CONFIG_LOCALVERSION_AUTO n
+
+          if [ -n "${CUSTOM_KERNEL_NAME:-}" ]; then
+            KN="$(printf '%s' "$CUSTOM_KERNEL_NAME" | tr -cd 'A-Za-z0-9._-')"
+            if [ -n "$KN" ]; then
+              set_kconfig CONFIG_LOCALVERSION "\"-$KN\""
+              PS_FRAG="../build/kernel/kleaf/impl/defconfig/arm64_16k_defconfig"
+              if grep -qs '^CONFIG_LOCALVERSION=' "$PS_FRAG"; then
+                sed -i "s/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"-$KN\"/" "$PS_FRAG"
+              fi
+              echo "[+] Kernel name: -$KN"
+            fi
+          fi
+
+          set_kconfig CONFIG_WERROR n
+          case "${{ inputs.zram_algo }}" in
+            zstd)
+              set_kconfig CONFIG_CRYPTO_ZSTD y
+              set_kconfig CONFIG_ZRAM_DEF_COMP_ZSTD y
+              set_kconfig CONFIG_ZRAM_DEF_COMP "\"zstd\""
+              echo "[+] ZRAM default compressor: zstd"
+              ;;
+            *)
+              set_kconfig CONFIG_CRYPTO_LZ4 y
+              set_kconfig CONFIG_ZRAM_DEF_COMP_LZ4 y
+              echo "[+] ZRAM default compressor: lz4 (default)"
+              ;;
+          esac
+          echo "KBUILD_CFLAGS += -Wno-error -Wno-unused-variable -Wno-unused-function -Wno-unused-label -Wno-unused-but-set-variable" >> Makefile
+
+          if [ "${{ matrix.root_variant }}" != "NoRoot" ]; then
+            set_kconfig CONFIG_KSU y
+            if [ "${{ inputs.dynamic_manager }}" = "true" ]; then
+              set_kconfig CONFIG_KSU_DYNAMIC_MANAGER y
+            else
+              set_kconfig CONFIG_KSU_DYNAMIC_MANAGER n
+            fi
+            set_kconfig CONFIG_KALLSYMS_ALL y
+            set_kconfig CONFIG_KPROBES y
+          fi
+          if [ "${{ matrix.root_variant }}" != "KowSU" ] && [ "${{ matrix.root_variant }}" != "NoRoot" ]; then
+            set_kconfig CONFIG_KSU_SUSFS y
+            set_kconfig CONFIG_KSU_SUSFS_SUS_PATH y
+            set_kconfig CONFIG_KSU_SUSFS_SUS_MOUNT y
+            set_kconfig CONFIG_KSU_SUSFS_SUS_KSTAT y
+            set_kconfig CONFIG_KSU_SUSFS_SPOOF_UNAME y
+            set_kconfig CONFIG_KSU_SUSFS_ENABLE_LOG y
+            set_kconfig CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS y
+            set_kconfig CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
+            set_kconfig CONFIG_KSU_SUSFS_OPEN_REDIRECT y
+            set_kconfig CONFIG_KSU_SUSFS_SUS_MAP y
+            set_kconfig CONFIG_KSU_HOOK_SUSFS_INLINE y
+            set_kconfig CONFIG_KSU_HOOK_TRACEPOINT n
+          fi
+
+          set_kconfig CONFIG_SELINUX_HIDE_SHELL_SU_TRANS y
+
+          if [ "Hybrid" != "none" ]; then
+            set_kconfig CONFIG_TMPFS_XATTR y
+            set_kconfig CONFIG_TMPFS_POSIX_ACL y
+            case "Hybrid" in
+              Mountify|Hybrid) set_kconfig CONFIG_OVERLAY_FS y ;;
+            esac
+            set_kconfig CONFIG_HYBRIDMOUNT y
+          fi
+
+          if [ "${{ inputs.enable_droidspaces }}" = "true" ]; then
+            set_kconfig CONFIG_PID_NS y
+            set_kconfig CONFIG_UTS_NS y
+            set_kconfig CONFIG_NET_NS y
+            set_kconfig CONFIG_IPC_NS y
+            set_kconfig CONFIG_USER_NS y
+            set_kconfig CONFIG_SYSVIPC y
+            set_kconfig CONFIG_POSIX_MQUEUE y
+            set_kconfig CONFIG_DEVTMPFS y
+            set_kconfig CONFIG_OVERLAY_FS y
+            set_kconfig CONFIG_TMPFS_POSIX_ACL y
+            set_kconfig CONFIG_TMPFS_XATTR y
+            set_kconfig CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+            set_kconfig CONFIG_NETFILTER_XT_TARGET_REJECT y
+            set_kconfig CONFIG_NETFILTER_XT_TARGET_LOG y
+            set_kconfig CONFIG_NETFILTER_XT_MATCH_RECENT y
+            set_kconfig CONFIG_IP_SET y
+            set_kconfig CONFIG_IP_SET_HASH_IP y
+            set_kconfig CONFIG_IP_SET_HASH_NET y
+            set_kconfig CONFIG_NETFILTER_XT_SET y
+            set_kconfig CONFIG_MACVLAN y
+            set_kconfig CONFIG_NF_NAT y
+            set_kconfig CONFIG_IP6_NF_NAT y
+            set_kconfig CONFIG_IP6_NF_TARGET_MASQUERADE y
+            echo "[+] DroidSpaces: PID/UTS/NET/IPC/USER ns + SysV IPC + POSIX MQ + devtmpfs + overlay + netfilter/ipset + macvlan/IPv6-NAT (GKI-ABI-safe set)"
+          fi
+
+          if [ "${{ inputs.enable_wifi_adapters }}" = "true" ]; then
+            set_kconfig CONFIG_WLAN y
+            set_kconfig CONFIG_CFG80211 m
+            set_kconfig CONFIG_CFG80211_WEXT y
+            set_kconfig CONFIG_MAC80211 m
+            set_kconfig CONFIG_WLAN_VENDOR_REALTEK y
+            set_kconfig CONFIG_RTL8187 m
+            set_kconfig CONFIG_RTL8XXXU m
+            set_kconfig CONFIG_RTL8XXXU_UNTESTED y
+            set_kconfig CONFIG_WLAN_VENDOR_RALINK y
+            set_kconfig CONFIG_RT2X00 m
+            set_kconfig CONFIG_RT2500USB m
+            set_kconfig CONFIG_RT73USB m
+            set_kconfig CONFIG_RT2800USB m
+            set_kconfig CONFIG_RT2800USB_RT33XX y
+            set_kconfig CONFIG_RT2800USB_RT35XX y
+            set_kconfig CONFIG_RT2800USB_RT3573 y
+            set_kconfig CONFIG_RT2800USB_RT53XX y
+            set_kconfig CONFIG_RT2800USB_RT55XX y
+            set_kconfig CONFIG_RT2800USB_UNKNOWN y
+            set_kconfig CONFIG_WLAN_VENDOR_ATH y
+            set_kconfig CONFIG_ATH_CARDS m
+            set_kconfig CONFIG_ATH9K_HTC m
+            set_kconfig CONFIG_CARL9170 m
+            set_kconfig CONFIG_WLAN_VENDOR_MEDIATEK y
+            set_kconfig CONFIG_MT7601U m
+            set_kconfig CONFIG_MT76x0U m
+            set_kconfig CONFIG_MT76x2U m
+            set_kconfig CONFIG_WLAN_VENDOR_ZYDAS y
+            set_kconfig CONFIG_ZD1211RW m
+            echo "[+] External USB Wi-Fi + monitor mode as modules (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on cfg80211/mac80211 - GKI keeps cfg80211 modular, so they build as .ko and are declared in the GKI module list by the next step. KMI-safe (append-only). Collected into the wifi-modules artifact; load with the bundled script."
+          fi
+
+          set_kconfig CONFIG_WIREGUARD y
+          set_kconfig CONFIG_TCP_CONG_ADVANCED y
+          set_kconfig CONFIG_TCP_CONG_BBR y
+          set_kconfig CONFIG_TCP_CONG_BIC n
+          set_kconfig CONFIG_TCP_CONG_WESTWOOD n
+          set_kconfig CONFIG_TCP_CONG_HTCP n
+          set_kconfig CONFIG_NET_SCH_FQ y
+          set_kconfig CONFIG_NET_SCH_CAKE y
+          set_kconfig CONFIG_IP_SET y
+          set_kconfig CONFIG_IP_SET_MAX 256
+          set_kconfig CONFIG_NETFILTER_XT_TARGET_HL y
+          set_kconfig CONFIG_NETFILTER_XT_TARGET_CONNMARK y
+          if grep -q 'fs/netfs/netfs.ko' modules.bzl 2>/dev/null && \
+             grep -q 'select NETFS_SUPPORT' fs/smb/client/Kconfig 2>/dev/null; then
+            echo "[i] CIFS left out on ${{ matrix.kernel_version }}: it would turn the GKI module netfs.ko into a built-in"
+          else
+            set_kconfig CONFIG_CIFS y
+          fi
+
+          if [ "${{ inputs.enable_nlmon }}" = "true" ]; then
+            set_kconfig CONFIG_NLMON y
+          fi
+
+          if [ "${{ inputs.enable_bpf }}" = "true" ]; then
+            set_kconfig CONFIG_BPF_SYSCALL y
+            set_kconfig CONFIG_BPF_JIT y
+            set_kconfig CONFIG_DEBUG_INFO_BTF y
+          fi
+
+          if [ -f drivers/misc/ntsync.c ]; then
+            set_kconfig CONFIG_NTSYNC y
+          fi
+
+          sed -i 's/check_defconfig//' build.config.gki* || true
+          sed -i 's/TRIM_NONLISTED_KMI=1/TRIM_NONLISTED_KMI=0/g' build.config.gki* || true
+          sed -i 's/KMI_SYMBOL_LIST_STRICT_MODE=1/KMI_SYMBOL_LIST_STRICT_MODE=0/g' build.config.gki* || true
+
+          for f in android/abi_gki_protected_exports_*; do
+            [ -f "$f" ] && : > "$f"
+          done
+          for bzl in BUILD.bazel ../build/kernel/kleaf/common_kernels.bzl; do
+            if [ -f "$bzl" ]; then
+              sed -i 's/trim_nonlisted_kmi = True/trim_nonlisted_kmi = False/g' "$bzl" || true
+              sed -i 's/kmi_symbol_list_strict_mode = True/kmi_symbol_list_strict_mode = False/g' "$bzl" || true
+            fi
+          done
+
+          if [ -f BUILD.bazel ] && grep -q '^common_kernel($' BUILD.bazel; then
+            for t in kernel_aarch64 kernel_aarch64_16k; do
+              if grep -q "^    name = \"$t\",\$" BUILD.bazel && \
+                 ! sed -n "/^    name = \"$t\",\$/,/^)/p" BUILD.bazel | grep -q 'check_defconfig'; then
+                sed -i "/^    name = \"$t\",\$/a\\    check_defconfig = \"disabled\"," BUILD.bazel
+                echo "[+] Kleaf defconfig check disabled for $t"
+              fi
+            done
+          fi
+          KLEAF_CK="../build/kernel/kleaf/common_kernels.bzl"
+          if [ -f "$KLEAF_CK" ]; then
+            sed -i 's/"match" if pre_defconfig_fragments else "minimized"/"disabled"/' "$KLEAF_CK" || true
+          fi
+
+      - name: Declare Wi-Fi modules in the GKI module list (Kleaf)
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          MB="common/modules.bzl"
+          [ -f "$MB" ] || { echo "::error::common/modules.bzl not found - cannot declare the Wi-Fi modules, Kleaf would reject them"; exit 1; }
+          grep -q '_COMMON_GKI_MODULES_LIST = \[' "$MB" || { echo "::error::_COMMON_GKI_MODULES_LIST not found in modules.bzl (tree layout changed) - tell me and I will re-point the injection"; exit 1; }
+          MODS="drivers/misc/eeprom/eeprom_93cx6.ko lib/crc-itu-t.ko net/wireless/cfg80211.ko net/mac80211/mac80211.ko drivers/net/wireless/ath/ath.ko drivers/net/wireless/ath/ath9k/ath9k_hw.ko drivers/net/wireless/ath/ath9k/ath9k_common.ko drivers/net/wireless/ath/ath9k/ath9k_htc.ko drivers/net/wireless/ath/carl9170/carl9170.ko drivers/net/wireless/realtek/rtl818x/rtl8187/rtl8187.ko drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.ko drivers/net/wireless/ralink/rt2x00/rt2x00lib.ko drivers/net/wireless/ralink/rt2x00/rt2x00usb.ko drivers/net/wireless/ralink/rt2x00/rt2500usb.ko drivers/net/wireless/ralink/rt2x00/rt73usb.ko drivers/net/wireless/ralink/rt2x00/rt2800lib.ko drivers/net/wireless/ralink/rt2x00/rt2800usb.ko drivers/net/wireless/mediatek/mt7601u/mt7601u.ko drivers/net/wireless/mediatek/mt76/mt76.ko drivers/net/wireless/mediatek/mt76/mt76-usb.ko drivers/net/wireless/mediatek/mt76/mt76x02-lib.ko drivers/net/wireless/mediatek/mt76/mt76x02-usb.ko drivers/net/wireless/mediatek/mt76/mt76x0/mt76x0-common.ko drivers/net/wireless/mediatek/mt76/mt76x0/mt76x0u.ko drivers/net/wireless/mediatek/mt76/mt76x2/mt76x2-common.ko drivers/net/wireless/mediatek/mt76/mt76x2/mt76x2u.ko drivers/net/wireless/zydas/zd1211rw/zd1211rw.ko"
+          if grep -q 'rtl8xxxu.ko' "$MB"; then
+            echo "[i] Wi-Fi modules already declared in modules.bzl"
+          else
+            awk -v mods="$MODS" '
+              /_COMMON_GKI_MODULES_LIST = \[/ && !d { print; n=split(mods,a," "); for(i=1;i<=n;i++) print "    \"" a[i] "\","; d=1; next }
+              { print }' "$MB" > "$MB.tmp" && mv "$MB.tmp" "$MB"
+            echo "[+] declared $(echo $MODS | wc -w) Wi-Fi modules in _COMMON_GKI_MODULES_LIST"
+          fi
+
+      - name: Compile Kernel (${{ matrix.kernel_version }} - Auto Bazel / build.sh Dispatch)
+        shell: bash
+        run: |
+          cd kernel_workspace
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/out/dist"
+
+          if [ "${{ matrix.build_tool }}" = "bazel" ] || { [ "${{ matrix.build_tool }}" = "auto" ] && [ -x tools/bazel ]; }; then
+            echo "[+] Building ${{ matrix.kernel_version }} with Kleaf / Bazel (page_size=${{ inputs.page_size }})..."
+            KTARGET="kernel_aarch64"
+            if [ "${{ inputs.page_size }}" = "16k" ]; then
+              if grep -qs '"kernel_aarch64_16k"' common/BUILD.bazel build/kernel/kleaf/common_kernels.bzl; then
+                KTARGET="kernel_aarch64_16k"
+              else
+                echo "::error::page_size=16k: this tree has no kernel_aarch64_16k target, and a 4k kernel under a 16k label won't boot"
+                exit 1
+              fi
+            fi
+            echo "KTARGET=$KTARGET" >> "$GITHUB_ENV"
+            BAZEL_TARGET="//common:${KTARGET}_dist"
+            DIST_OUT="$GITHUB_WORKSPACE/kernel_workspace/out/dist"
+            if grep -q 'pkg_install' build/kernel/kleaf/common_kernels.bzl 2>/dev/null; then
+              DIST_FLAG="--destdir=$DIST_OUT"
+            else
+              DIST_FLAG="--dist_dir=$DIST_OUT"
+            fi
+            BAZEL_CACHE=()
+            if [ "${{ inputs.use_cache }}" = "true" ]; then
+              BAZEL_CACHE=(--disk_cache="$HOME/.cache/bazel/disk")
+            fi
+            tools/bazel run --config=fast --verbose_failures "${BAZEL_CACHE[@]}" "${BAZEL_TARGET}" -- "$DIST_FLAG"
+          else
+            if [ "${{ inputs.page_size }}" = "16k" ]; then
+              echo "::error::page_size=16k needs the Kleaf build; build.sh here only does the default 4k config"
+              exit 1
+            fi
+            echo "[+] Building ${{ matrix.kernel_version }} with legacy build/build.sh + ccache..."
+            export CCACHE_DIR="$HOME/.cache/ccache"
+            export USE_CCACHE=1
+            ccache -M 12G || true
+            LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 DIST_DIR="$GITHUB_WORKSPACE/kernel_workspace/out/dist" build/build.sh
+          fi
+
+          IMG="out/dist/Image"
+          [ -f "$IMG" ] || IMG="bazel-bin/common/${KTARGET:-kernel_aarch64}/Image"
+          if [ -f "$IMG" ] && [ "$(od -An -tx4 -j56 -N4 "$IMG" | tr -d ' ')" = "644d5241" ]; then
+            case $(( ($(od -An -tu8 -j24 -N8 "$IMG" | tr -d ' ') >> 1) & 3 )) in
+              1) BUILT_PS=4k ;; 2) BUILT_PS=16k ;; 3) BUILT_PS=64k ;; *) BUILT_PS="" ;;
+            esac
+            if [ -n "$BUILT_PS" ]; then
+              echo "[i] Image page size: $BUILT_PS"
+              if [ "$BUILT_PS" != "${{ inputs.page_size }}" ]; then
+                echo "::error::asked for ${{ inputs.page_size }} pages but the Image that came out is $BUILT_PS"
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: KMI check against Google's own build (@Dev_DcS)
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel_workspace
+        run: |
+          set -uo pipefail
+          TARGET="${KTARGET:-kernel_aarch64}"
+          REF="${{ matrix.kmi_ref_branch }}"
+          MINE="$(find out/dist "bazel-bin/common/$TARGET" -maxdepth 2 -name vmlinux.symvers 2>/dev/null | head -n1 || true)"
+          if [ -z "$MINE" ]; then
+            echo "::warning::no vmlinux.symvers in the build output - KMI not cross-checked"
+            exit 0
+          fi
+          if [ -z "$REF" ]; then
+            echo "::warning::Google publishes no build to compare ${{ matrix.gki_branch }} with - KMI not cross-checked"
+            exit 0
+          fi
+
+          CI="https://ci.android.com/builds"
+          BID="$(curl -fsSL --retry 3 --max-time 60 "$CI/branches/aosp_kernel-common-${REF}/status.json" \
+                   | python3 -c 'import json, sys; print(next(t["last_known_good_build"] for t in json.load(sys.stdin)["targets"] if t["name"] == sys.argv[1]))' "$TARGET" 2>/dev/null || true)"
+          THEIRS="$RUNNER_TEMP/google.symvers"
+          if [ -z "$BID" ] || ! curl -fsSL --retry 3 --max-time 300 -o "$THEIRS" "$CI/submitted/$BID/$TARGET/latest/raw/vmlinux.symvers"; then
+            echo "::warning::could not fetch Google's vmlinux.symvers for $REF - KMI not cross-checked"
+            exit 0
+          fi
+
+          LIST="common/gki/aarch64/symbols/pixel"
+          [ -f "$LIST" ] || LIST="common/android/abi_gki_aarch64_pixel"
+          rc=0
+          python3 - "$MINE" "$THEIRS" "$LIST" "$REF" "$BID" <<'PY' || rc=$?
+          import sys
+
+          def crcs(path):
+              out = {}
+              with open(path) as f:
+                  for line in f:
+                      col = line.rstrip("\n").split("\t")
+                      if len(col) >= 2 and col[0].startswith("0x"):
+                          out[col[1]] = col[0]
+              return out
+
+          mine, theirs = crcs(sys.argv[1]), crcs(sys.argv[2])
+          ref, bid = sys.argv[4], sys.argv[5]
+          if len(mine) < 1000 or len(theirs) < 1000:
+              print(f"::warning::symbol lists look wrong (ours {len(mine)}, Google's {len(theirs)}) - KMI not cross-checked")
+              sys.exit(0)
+          try:
+              with open(sys.argv[3]) as f:
+                  pixel = {l.strip() for l in f if l.strip() and not l.lstrip().startswith(("[", "#"))}
+          except OSError:
+              pixel = set()
+
+          changed = sorted(s for s in theirs if s in mine and mine[s] != theirs[s])
+          missing = sorted(s for s in theirs if s not in mine)
+          hits = [s for s in changed + missing if not pixel or s in pixel]
+
+          print(f"[i] compared with Google's {ref} build {bid}: {len(theirs)} exported symbols, "
+                f"{len(changed)} with a different CRC, {len(missing)} not exported here")
+          for s in (changed + missing)[:40]:
+              print(f"      {'CRC ' if s in mine else 'gone'}  {s}{'   <- Pixel list' if s in pixel else ''}")
+          if hits:
+              print(f"KMI_HITS={len(hits)} e.g. {', '.join(hits[:6])}")
+              sys.exit(3)
+          scope = f"all {len(pixel & theirs.keys())} Pixel-list symbols" if pixel else "every exported symbol"
+          print(f"[+] KMI intact: {scope} match Google's build")
+          PY
+          if [ "$rc" -eq 3 ]; then
+            MSG="symbols the Pixel drivers import do not match Google's $REF build (list above); modules using them will not load"
+            if [ "${{ matrix.kmi_ref_exact }}" = "true" ]; then
+              echo "::error::KMI broken: $MSG. The ABI changed against the exact Google build - not packaging a kernel that would loop at boot. allow_version_mismatch does NOT override a real CRC break; drop whatever moved the ABI."
+              exit 1
+            fi
+            echo "::warning::KMI differs: $MSG. Tip build against a near reference, so it may be version noise - boot-test before trusting it."
+          elif [ "$rc" -ne 0 ]; then
+            echo "::warning::KMI comparison did not run to the end (rc=$rc)"
+          fi
+
+      - name: Verify SUSFS made it into the build
+        if: ${{ matrix.root_variant != 'KowSU' }}
+        shell: bash
+        run: |
+          cd kernel_workspace
+          cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify susfs, refusing to guess"; exit 1; }
+          grep -q "^CONFIG_KSU_SUSFS=y" "$cfg" || { echo "::error::CONFIG_KSU_SUSFS is not in $cfg - the driver offers no such symbol, so susfs.o never compiled. This would have shipped as a 'susfs' build with zero susfs in it."; exit 1; }
+          if [ "${{ inputs.bundle_kpm }}" = "true" ]; then
+            grep -q "^CONFIG_KALLSYMS_ALL=y" "$cfg" || { echo "::error::bundle_kpm asked but CONFIG_KALLSYMS_ALL didn't stick - a KPM runtime would starve on this kernel"; exit 1; }
+          fi
+          obj="$(find -L bazel-bin out -name 'susfs*.o' -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$obj" ] || { echo "::error::config claims susfs but no susfs object exists in the output tree - something's lying"; exit 1; }
+          echo "[+] susfs verified in the walls: CONFIG_KSU_SUSFS=y and $(basename "$obj") on disk"
+
+      - name: Verify NFQUEUE, conntrack & connmark made it into the build
+        shell: bash
+        run: |
+          cd kernel_workspace
+          cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify netfilter support"; exit 1; }
+          missing=""
+          for opt in NETFILTER_XT_TARGET_NFQUEUE NETFILTER_NETLINK_QUEUE \
+                     NF_CONNTRACK NETFILTER_XT_MATCH_CONNTRACK \
+                     NF_CONNTRACK_MARK NETFILTER_XT_CONNMARK \
+                     NETFILTER_XT_TARGET_CONNMARK NETFILTER_XT_MATCH_CONNMARK; do
+            grep -q "^CONFIG_${opt}=y" "$cfg" || missing="$missing CONFIG_${opt}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::not built into this kernel:$missing - NFQUEUE / conntrack / connmark rules would fail on the phone"
+            exit 1
+          fi
+          echo "[+] netfilter verified: NFQUEUE, conntrack and connmark are built in"
+
+      - name: Build & Package Mosey wonder KSU Module (out-of-tree `.ko`)
+        id: mosey
+
+        continue-on-error: true
+        working-directory: ${{ github.workspace }}/kernel_workspace
+        shell: bash
+        env:
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/mosey_src"
+          OBJ="$RUNNER_TEMP/mosey_kobj"; rm -rf "$OBJ"; mkdir -p "$OBJ"
+
+          cfg=""
+          for c in bazel-bin/common/${KTARGET:-kernel_aarch64}_config/out_dir/.config out/dist/.config out/.config; do
+            [ -f "$c" ] && { cfg="$c"; break; }
+          done
+          [ -n "$cfg" ] || cfg="$(find bazel-bin/common out -maxdepth 4 -name .config -type f 2>/dev/null | head -n1 || true)"
+          img=""
+          for i in out/dist/Image bazel-bin/common/${KTARGET:-kernel_aarch64}/Image; do
+            [ -f "$i" ] && { img="$i"; break; }
+          done
+          [ -n "$img" ] || img="$(find . -maxdepth 5 -type f -name Image 2>/dev/null | head -n1 || true)"
+          if [ -z "$cfg" ] || [ -z "$img" ]; then
+            echo "::warning::Mosey: no .config/Image found for this family, skipping module (kernel zip unaffected)"
+            exit 0
+          fi
+
+          krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"
+          [ -n "$krel" ] || krel="${{ steps.sync-kernel.outputs.resolved_kver }}"
+
+          clang_ver="$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants 2>/dev/null | head -n1 || true)"
+          clang_bin="$(sed -n 's/^CLANG_PREBUILT_BIN=//p' common/build.config.common 2>/dev/null | head -n1 || true)"
+          clang_bin="${clang_bin//\$\{CLANG_VERSION\}/$clang_ver}"
+          if [ ! -x "$clang_bin/clang" ] && [ -n "$clang_ver" ]; then
+            clang_bin="prebuilts/clang/host/linux-x86/clang-${clang_ver}/bin"
+          fi
+          if [ ! -x "$clang_bin/clang" ]; then
+            clang_bin="$(find prebuilts*/clang/host/linux-x86 -maxdepth 2 -path '*/clang-r*/bin' -type d 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [ -z "$clang_bin" ] || [ ! -x "$clang_bin/clang" ]; then
+            echo "::warning::Mosey: no prebuilt clang found, skipping module (kernel zip unaffected)"
+            exit 0
+          fi
+          export PATH="$PWD/$clang_bin:$PATH"
+
+          cp "$cfg" "$OBJ/.config"
+          if [ -f common/scripts/config ]; then
+            common/scripts/config --file "$OBJ/.config" --disable RUST --disable TRIM_UNUSED_KSYMS || true
+          fi
+
+          mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+              LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ -j"$(nproc)")
+          "${mk[@]}" olddefconfig
+          "${mk[@]}" modules_prepare
+          echo "$krel" > "$OBJ/include/config/kernel.release"
+          printf '#define UTS_RELEASE "%s"\n' "$krel" > "$OBJ/include/generated/utsrelease.h"
+
+          sv="$(find "bazel-bin/common/${KTARGET:-kernel_aarch64}" out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
+          if [ -n "$sv" ]; then cp "$sv" "$OBJ/Module.symvers"; else echo "::warning::Mosey: no symvers, core symbols unversioned"; fi
+          : > "$OBJ/.module_tree_ready"
+
+          "${mk[@]}" M="$SRC" KBUILD_MODPOST_WARN=1 modules
+          ko="$SRC/wonder_mosey_wild.ko"
+          llvm-strip --strip-debug "$ko" || true
+          vermagic="$(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
+          echo "[+] built wonder_mosey_wild.ko  vermagic: $vermagic"
+          case "$vermagic" in
+            "$krel "*) ;;
+            *) echo "::warning::Mosey: vermagic '$vermagic' does not start with $krel" ;;
+          esac
+
+          ENABLER="$GITHUB_WORKSPACE/mosey/enabler"
+          PKG="$GITHUB_WORKSPACE/mosey_wonder/pkg"
+          rm -rf "$GITHUB_WORKSPACE/mosey_wonder"; mkdir -p "$PKG"
+          if [ -d "$ENABLER" ]; then
+            echo "[+] Baking wonder_mosey_wild.ko into the full Mosey enabler module"
+            cp -a "$ENABLER/." "$PKG/"
+            rm -f "$PKG/NOTICE-wonder.md"
+            MODNAME="Mosey-enabler"
+            if [ -f "$ENABLER/blobs.manifest" ]; then
+              MOSEY_SHIM_BASE="${{ vars.MOSEY_SHIM_BASE }}" bash "$GITHUB_WORKSPACE/tools/fetch-blobs.sh" "$ENABLER/blobs.manifest" "$PKG" \
+                || echo "::warning::Mosey enabler: blob fetch reported errors; the shim may be absent from the zip. Set the MOSEY_SHIM_BASE repo variable to where you host the GPLv2 shim APKs."
+              rm -f "$PKG/blobs.manifest"
+            fi
+            for a in system_ext/priv-app/MoseyBridgeShim/MoseyBridgeShim.apk payload/MoseyBridgeShim.apk; do
+              [ -s "$PKG/$a" ] || echo "::warning::Mosey enabler: $a missing from the zip - fetch-blobs couldn't place it (check the MOSEY_SHIM_BASE repo variable and the manifest URLs). customize.sh will flag it on-device."
+            done
+          else
+            echo "[+] No mosey/enabler in repo; shipping the minimal wonder loader module"
+            mkdir -p "$PKG/META-INF/com/google/android"
+            cat > "$PKG/module.prop" <<'PROP_EOF'
+          id=mosey_wonder
+          name=Mosey wonder phy
+          version=@KREL@
+          versionCode=@VCODE@
+          author=@Dev_DcS
+          description=Loads wonder_mosey_wild.ko so mosey-extended gets its 'wonder' phy. Only loads on the kernel it was built with: @KREL@
+          PROP_EOF
+            cat > "$PKG/post-fs-data.sh" <<'PFD_EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          LOG="$MODDIR/wonder.log"
+
+          [ -d /sys/module/wonder_mosey_wild ] && exit 0
+
+          (
+            i=0
+            while [ ! -d /sys/module/cfg80211 ] && [ "$i" -lt 120 ]; do
+              sleep 1
+              i=$((i + 1))
+            done
+            if [ ! -d /sys/module/cfg80211 ]; then
+              echo "cfg80211 never showed up after ${i}s, not loading" > "$LOG"
+              exit 0
+            fi
+            KO="$MODDIR/wonder_mosey_wild.ko"
+            if [ -s "$MODDIR/mac_addr" ]; then
+              set -- "$KO" "mac_addr=$(head -n1 "$MODDIR/mac_addr")"
+            else
+              set -- "$KO"
+            fi
+            if insmod "$@" > "$LOG" 2>&1; then
+              echo "loaded after ${i}s on $(uname -r)" >> "$LOG"
+            else
+              echo "insmod failed on $(uname -r), see dmesg | grep wonder" >> "$LOG"
+            fi
+          ) &
+          PFD_EOF
+            cat > "$PKG/customize.sh" <<'CUST_EOF'
+          BUILT_FOR="@KREL@"
+          RUNNING="$(uname -r)"
+
+          ui_print "- wonder_mosey_wild for $BUILT_FOR"
+          if [ "$RUNNING" != "$BUILT_FOR" ]; then
+            ui_print "! Running kernel is $RUNNING"
+            ui_print "! The module will very likely be refused until you"
+            ui_print "! flash the matching Wild kernel from the same run."
+          fi
+          if [ ! -d /sys/module/cfg80211 ]; then
+            ui_print "! cfg80211 isn't loaded right now. It normally comes"
+            ui_print "! with the Wi-Fi driver, the phy loads once it is."
+          fi
+          ui_print "- MAC: $(head -n1 "$MODPATH/mac_addr" 2>/dev/null)"
+          ui_print "  change it in /data/adb/modules/mosey_wonder/mac_addr"
+          CUST_EOF
+            cat > "$PKG/META-INF/com/google/android/update-binary" <<'UB_EOF'
+          #!/sbin/sh
+
+          umask 022
+
+          ui_print() { echo "$1"; }
+
+          OUTFD=$2
+          ZIPFILE=$3
+
+          mount /data 2>/dev/null
+
+          if [ ! -f /data/adb/magisk/util_functions.sh ]; then
+            ui_print "Install this from the KernelSU or Magisk app."
+            exit 1
+          fi
+          . /data/adb/magisk/util_functions.sh
+          install_module
+          exit 0
+          UB_EOF
+            echo '#MAGISK' > "$PKG/META-INF/com/google/android/updater-script"
+            sed -i -e "s|@KREL@|$krel|g" -e "s|@VCODE@|${GITHUB_RUN_NUMBER}|g" "$PKG/module.prop" "$PKG/customize.sh"
+            MODNAME="Mosey-wonder"
+          fi
+
+          cp "$ko" "$PKG/wonder_mosey_wild.ko"
+          echo "$MOSEY_MAC" > "$PKG/mac_addr"
+          for s in post-fs-data.sh wonder-load.sh service.sh post-mount.sh boot-completed.sh                    customize.sh uninstall.sh action.sh mosey-control.sh                    META-INF/com/google/android/update-binary; do
+            [ -f "$PKG/$s" ] && chmod 0755 "$PKG/$s"
+          done
+
+          ZIP="$GITHUB_WORKSPACE/${krel}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-${MODNAME}.zip"
+          (cd "$PKG" && zip -qr9 "$ZIP" .)
+          echo "built=1" >> "$GITHUB_OUTPUT"
+          unzip -l "$ZIP" | tail -25
+
+      - name: Package Flashable AnyKernel3 Archive & BuildInfo
+        shell: bash
+        env:
+          BLOCK_MODULES: ${{ inputs.block_modules }}
+          MOSEY_MAC: ${{ inputs.mosey_mac_addr }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git AnyKernel3 || \
+            git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          AK3_COMMIT="$(git -C AnyKernel3 rev-parse --short HEAD 2>/dev/null || echo unknown)"
+          rm -rf AnyKernel3/.git
+
+          if [ -f kernel_workspace/out/dist/Image ]; then
+            cp -f kernel_workspace/out/dist/Image AnyKernel3/Image
+          elif [ -f kernel_workspace/bazel-bin/common/${KTARGET:-kernel_aarch64}/Image ]; then
+            cp -f kernel_workspace/bazel-bin/common/${KTARGET:-kernel_aarch64}/Image AnyKernel3/Image
+          else
+            FOUND_IMG=$(find kernel_workspace -type f -name "Image" | head -n 1 || true)
+            if [ -n "$FOUND_IMG" ]; then
+              cp -f "$FOUND_IMG" AnyKernel3/Image
+            fi
+          fi
+
+          if [ ! -f AnyKernel3/Image ]; then
+            echo "[-] Error: Compiled kernel Image not found!"
+            exit 1
+          fi
+
+          KMI_TAG="${{ steps.sync-kernel.outputs.kmi_tag }}"
+          cat > AnyKernel3/tools/kmi-guard.sh <<'GUARD_EOF'
+          zip_kmi="@KMI@"
+          zip_page="@PAGE@"
+
+          run_rel="$(uname -r)"
+          run_kmi="$(echo "$run_rel" | grep -o 'android[0-9][0-9]*-[0-9][0-9]*' | head -n1)"
+          case "$(awk '/^KernelPageSize:/ { print $2; exit }' /proc/self/smaps 2>/dev/null)" in
+            4)  run_page=4k ;;
+            16) run_page=16k ;;
+            *)  run_page="" ;;
+          esac
+
+          ui_print " " "  -> This zip:    KMI ${zip_kmi:-unknown}, $zip_page pages"
+          ui_print "  -> Running now: KMI ${run_kmi:-unknown}, ${run_page:-unknown} pages"
+
+          if [ -e /data/local/tmp/kmi_guard_off ]; then
+            ui_print "  -> /data/local/tmp/kmi_guard_off is there, not checking"
+          elif [ -n "$zip_kmi" ] && [ -n "$run_kmi" ] && [ "$run_kmi" != "$zip_kmi" ]; then
+            abort "  -> Wrong KMI generation for this phone ($run_rel)." \
+                  "     Its drivers are built for $run_kmi and will not load on $zip_kmi:" \
+                  "     that is a bootloop, so nothing was flashed." \
+                  "     Build ${run_kmi%-*}-$(echo "$run_rel" | cut -d. -f1,2) with kmi_generation=${run_kmi##*-} instead."
+          elif [ -n "$run_page" ] && [ "$run_page" != "$zip_page" ]; then
+            abort "  -> Wrong page size for this phone." \
+                  "     It runs $run_page pages, this kernel is built for $zip_page:" \
+                  "     that is a bootloop, so nothing was flashed." \
+                  "     Build again with page_size=$run_page."
+          fi
+          GUARD_EOF
+          sed -i "s/@KMI@/${KMI_TAG}/; s/@PAGE@/${{ inputs.page_size }}/" AnyKernel3/tools/kmi-guard.sh
+          if grep -q '^\. tools/ak3-core\.sh' AnyKernel3/anykernel.sh; then
+            sed -i '/^\. tools\/ak3-core\.sh/a . $AKHOME/tools/kmi-guard.sh' AnyKernel3/anykernel.sh
+            echo "[+] flash guard in place: KMI ${KMI_TAG:-unknown}, ${{ inputs.page_size }} pages"
+          else
+            echo "::warning::anykernel.sh has a layout this step does not know - the zip has no KMI / page-size guard"
+          fi
+
+          KVER_FULL="${{ steps.sync-kernel.outputs.resolved_kver }}"
+          PS_TAG=""
+          [ "${{ inputs.page_size }}" = "16k" ] && PS_TAG="-16k"
+          BLOCK_LIST="$(printf '%s' "$BLOCK_MODULES" | tr -cd 'A-Za-z0-9._,-')"
+          if [ -n "$BLOCK_LIST" ]; then
+            sed -i "/^write_boot;/i patch_cmdline 'kernelsu.block_modules' 'kernelsu.block_modules=$BLOCK_LIST'" AnyKernel3/anykernel.sh
+            grep -q "kernelsu.block_modules=$BLOCK_LIST" AnyKernel3/anykernel.sh || { echo "::error::could not wire block_modules into anykernel.sh"; exit 1; }
+            echo "[+] block list for the boot police: $BLOCK_LIST"
+          fi
+
+
+          SUSFS_STATE="on"
+          case "${{ matrix.root_variant }}" in
+            KowSU)  SUSFS_STATE="off (KowSU driver has no susfs glue)" ;;
+            *)      SUSFS_STATE="ON, verified in .config @ $(cat kernel_workspace/susfs_commit.txt 2>/dev/null || echo '?')" ;;
+          esac
+
+          BUILT_CFG="$(find "$GITHUB_WORKSPACE/kernel_workspace/bazel-bin/common" "$GITHUB_WORKSPACE/kernel_workspace/out" -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          cfg_state() {
+            if [ -n "$BUILT_CFG" ] && grep -q "^CONFIG_$1=[ym]" "$BUILT_CFG"; then echo "on"; else echo "off"; fi
+          }
+          MOSEY_STATE="out-of-tree module (asked for ${{ inputs.mosey_mode }}; a built-in phy is not possible while cfg80211 is a GKI module)"
+          [ "${{ inputs.mosey_mode }}" = "disabled" ] && MOSEY_STATE="disabled"
+          cat << EOF > BuildInfo.txt
+          Kernel Family: ${{ matrix.kernel_version }}
+          Resolved Kernel Version: ${KVER_FULL}
+          Page Size: ${{ inputs.page_size }}
+          KMI: ${KMI_TAG} (flash only on a phone whose stock uname -r shows the same)
+          Manifest Branch: ${{ matrix.manifest_branch }}
+          SUSFS: ${SUSFS_STATE} (${{ matrix.susfs_branch }})
+          Blocked modules: ${BLOCK_LIST:-none}
+          KPM runtime zip: ${{ inputs.bundle_kpm }}
+          Root Implementation: FullHouse (${{ inputs.core }} @ $(cut -c1-10 kernel_workspace/fullhouse_commit.txt 2>/dev/null || echo ?))
+          Manager lock: ca.devdcs.fullhouse + backup key, dynamic manager ${{ inputs.dynamic_manager }}
+          Root folder (FH_ROOT): ${{ inputs.fh_root }}
+          Metamodule: Hybrid (built-in VFS $(cat kernel_workspace/hybridmount_ref.txt 2>/dev/null || echo ?), CONFIG_HYBRIDMOUNT $(cfg_state HYBRIDMOUNT))
+          Partition Guards: Baseband-guard $(cfg_state BBG), nv_guard $(cfg_state NV_WRITE_GUARD)
+          Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
+          Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
+          NTSync (/dev/ntsync): $(cfg_state NTSYNC)
+          DroidSpaces-OSS: $(cfg_state SYSVIPC)
+          Mosey Extended Mode: ${MOSEY_STATE} (MAC: ${MOSEY_MAC})
+          NLMON Capture: $(cfg_state NLMON)
+          Module Check Bypass: ${{ inputs.allow_version_mismatch }}
+          shell->su SELinux hide: $(cfg_state SELINUX_HIDE_SHELL_SU_TRANS)
+          AnyKernel3: ${AK3_COMMIT}
+          EOF
+
+      - name: Upload flashable AnyKernel3 (folder contents - the artifact zip IS the flashable)
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}-Mosey-AnyKernel3"
+          path: AnyKernel3/*
+          if-no-files-found: error
+
+      - name: Collect Wi-Fi adapter modules
+        if: ${{ inputs.enable_wifi_adapters == true }}
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          OUT="wifi_modules"; rm -rf "$OUT"; mkdir -p "$OUT"
+          WANT='cfg80211|mac80211|rtl8187|rtl8xxxu|rt2x00|rt2800|rt2500usb|rt73usb|ath9k_htc|ath9k_common|ath9k_hw|/ath\.ko$|carl9170|mt7601u|mt76|zd1211rw|crc-itu-t|eeprom_93cx6'
+          n=0
+          while IFS= read -r ko; do b="$(basename "$ko")"; [ -e "$OUT/$b" ] || { cp -f "$ko" "$OUT/" && n=$((n+1)); }; done < <(find -L kernel_workspace -type f -name '*.ko' 2>/dev/null | grep -Ei "$WANT" | sort -u || true)
+          if [ "$n" -eq 0 ]; then
+            echo "::warning::enable_wifi_adapters was ON but no Wi-Fi .ko were collected - check the build declared and built them"
+            exit 0
+          fi
+
+          FW="$OUT/firmware"; mkdir -p "$FW"; fw_n=0
+          fw_get() {
+            local f="$1" d; d="$FW/$(dirname "$f")"; mkdir -p "$d"
+            for base in \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain" \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main"; do
+              if curl -fsSL --retry 2 "$base/$f" -o "$FW/$f" 2>/dev/null && [ -s "$FW/$f" ]; then
+                fw_n=$((fw_n+1)); return 0
+              fi
+            done
+            rm -f "$FW/$f"; echo "  (firmware not found upstream: $f)"
+          }
+          for f in \
+            rtlwifi/rtl8188fufw.bin rtlwifi/rtl8188eufw.bin \
+            rtlwifi/rtl8192cufw.bin rtlwifi/rtl8192cufw_A.bin rtlwifi/rtl8192cufw_B.bin rtlwifi/rtl8192cufw_TMSC.bin \
+            rtlwifi/rtl8192eu_nic.bin rtlwifi/rtl8723bu_nic.bin rtlwifi/rtl8192fu_nic.bin \
+            rtlwifi/rtl8710bufw_SMIC.bin rtlwifi/rtl8710bufw_UMC.bin \
+            ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw carl9170-1.fw \
+            rt2860.bin rt2870.bin rt3070.bin rt3071.bin rt3090.bin \
+            mediatek/mt7601u.bin mediatek/mt7610u.bin mediatek/mt7662.bin mediatek/mt7662_rom_patch.bin \
+            zd1211/zd1211_ub zd1211/zd1211_uphr zd1211/zd1211b_ub zd1211/zd1211b_uphr; do
+            fw_get "$f"
+          done
+          find "$FW" -type d -empty -delete 2>/dev/null || true
+
+          vermagic="$(modinfo "$OUT"/cfg80211.ko 2>/dev/null | awk '/^vermagic:/{print $2}')"
+          { echo '#!/system/bin/sh'
+            echo 'cd "$(dirname "$0")" || exit 1'
+            echo 'if [ -d firmware ]; then'
+            echo '  mkdir -p /data/vendor/firmware'
+            echo '  cp -rf firmware/. /data/vendor/firmware/ 2>/dev/null'
+            echo '  [ -w /sys/module/firmware_class/parameters/path ] && echo /data/vendor/firmware > /sys/module/firmware_class/parameters/path'
+            echo 'fi'
+            echo 'for p in 1 2 3 4 5; do for ko in *.ko; do insmod "$ko" 2>/dev/null; done; done'
+            echo 'echo "loaded - plug the adapter, then: iw dev ; iw phy phy0 interface add mon0 type monitor ; ip link set mon0 up"'
+          } > "$OUT/load-wifi.sh"
+          { echo "External USB Wi-Fi adapter modules + firmware for this exact kernel (vermagic ${vermagic:-see modinfo})."
+            echo "They load ONLY on the kernel they were built with."
+            echo "Covers: Realtek rtl8xxxu/rtl8187, Ralink/MediaTek rt2800usb RT30xx-RT55xx, Atheros ath9k_htc + carl9170, MediaTek mt7601u/mt76x2u, zd1211rw."
+            echo "Firmware ($fw_n blobs) is bundled under firmware/; load-wifi.sh copies it to /data/vendor/firmware and points the kernel loader there (firmware_class.path)."
+            echo "If an adapter still reports missing firmware, SELinux may block the kernel read - a rooted 'setenforce 0' while testing confirms it."
+            echo "Out-of-tree (not here): Realtek 8812au/8814au/8821cu (Alfa AC) - ask to add separately."
+            echo "Load: push this folder to the phone, then  su -c 'sh load-wifi.sh'"
+            echo "Signed: @Dev_DcS"
+          } > "$OUT/README.txt"
+          echo "[+] collected $n Wi-Fi .ko + $fw_n firmware blobs (vermagic ${vermagic:-?})"
+
+      - name: Fetch KPatch-Next-Module (KPM runtime for the manager)
+        if: ${{ inputs.bundle_kpm }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p kpm_out
+          if gh release download --repo KernelSU-Next/KPatch-Next-Module --pattern 'KPatch-Next-Module*.zip' --dir kpm_out 2>/dev/null; then
+            echo "[+] KPM runtime: $(ls kpm_out | tr '\n' ' ')"
+          else
+            echo "::warning::KPatch-Next-Module fetch failed - grab it from KernelSU-Next/KPatch-Next-Module releases by hand"
+          fi
+          if compgen -G "$GITHUB_WORKSPACE/sources/kpms/*.kpm" > /dev/null; then
+            cp "$GITHUB_WORKSPACE"/sources/kpms/*.kpm kpm_out/
+            echo "[+] vendored KPMs along for the ride: $(cd kpm_out && ls *.kpm 2>/dev/null | tr '\n' ' ')"
+          fi
+
+      - name: Fetch metamodule (Hybrid)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p metamodule_out
+          case "Hybrid" in
+            NoMount)        META_REPO="maxsteeel/nomount" ;;
+            ZeroMount)      META_REPO="Enginex0/zeromount" ;;
+            Mountify)       META_REPO="backslashxx/mountify" ;;
+            Hybrid)         META_REPO="Hybrid-Mount/meta-hybrid_mount" ;;
+            Magic-Mount-rs) META_REPO="Tools-cx-app/meta-magic_mount-rs" ;;
+            *)              META_REPO="" ;;
+          esac
+          [ -z "$META_REPO" ] && { echo "[i] no metamodule to fetch"; exit 0; }
+          echo "[+] Fetching Hybrid module ($META_REPO, latest release)..."
+          if gh release download --repo "$META_REPO" --pattern '*.zip' --dir metamodule_out 2>/dev/null; then
+            echo "[+] metamodule zip(s): $(ls metamodule_out 2>/dev/null | tr '\n' ' ')"
+          else
+            echo "::warning::could not fetch $META_REPO (no zip asset or repo unavailable); install the metamodule by hand"
+          fi
+
+      - name: Build Re-Kernel module (out-of-tree, experimental, @Dev_DcS)
+        if: ${{ inputs.enable_rekernel }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd kernel_workspace
+          REK_SRC="$GITHUB_WORKSPACE/sources/rekernel/LKM-Source"
+          LOADER="$GITHUB_WORKSPACE/sources/rekernel/loader"
+          if [ ! -f "$REK_SRC/Makefile" ]; then echo "::warning::Re-Kernel: vendored source missing, skipping (kernel zip unaffected)"; exit 0; fi
+          SHARED_OBJ="$RUNNER_TEMP/mosey_kobj"
+          if [ -f "$SHARED_OBJ/.module_tree_ready" ]; then
+            OBJ="$SHARED_OBJ"
+            echo "[i] Re-Kernel: building in the module tree the Mosey step already prepared"
+          else
+            OBJ="$RUNNER_TEMP/rek_kobj"; rm -rf "$OBJ"; mkdir -p "$OBJ"
+          fi
+          REK="$GITHUB_WORKSPACE/rekernel_build"; rm -rf "$REK"; mkdir -p "$REK"; cp -a "$REK_SRC/." "$REK/"
+          cfg=""; for c in bazel-bin/common/${KTARGET:-kernel_aarch64}_config/out_dir/.config out/dist/.config out/.config; do [ -f "$c" ] && cfg="$c" && break; done
+          [ -n "$cfg" ] || cfg="$(find . -maxdepth 5 -type f -name .config 2>/dev/null | head -n1 || true)"
+          img=""; for i in out/dist/Image bazel-bin/common/${KTARGET:-kernel_aarch64}/Image; do [ -f "$i" ] && img="$i" && break; done
+          [ -n "$img" ] || img="$(find . -maxdepth 5 -type f -name Image 2>/dev/null | head -n1 || true)"
+          if [ -z "$cfg" ] || [ -z "$img" ]; then echo "::warning::Re-Kernel: no .config/Image, skipping (kernel zip unaffected)"; exit 0; fi
+          krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"; [ -n "$krel" ] || krel="${{ steps.sync-kernel.outputs.resolved_kver }}"
+          clang_ver="$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants 2>/dev/null | head -n1 || true)"
+          clang_bin="$(sed -n 's/^CLANG_PREBUILT_BIN=//p' common/build.config.common 2>/dev/null | head -n1 || true)"
+          clang_bin="${clang_bin//\$\{CLANG_VERSION\}/$clang_ver}"
+          [ -x "$clang_bin/clang" ] || clang_bin="prebuilts/clang/host/linux-x86/clang-${clang_ver}/bin"
+          [ -x "$clang_bin/clang" ] || clang_bin="$(find prebuilts*/clang/host/linux-x86 -maxdepth 2 -path '*/clang-r*/bin' -type d 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$clang_bin" ] || [ ! -x "$clang_bin/clang" ]; then echo "::warning::Re-Kernel: no prebuilt clang, skipping"; exit 0; fi
+          export PATH="$PWD/$clang_bin:$PATH"
+          [ "$OBJ" = "$SHARED_OBJ" ] || cp "$cfg" "$OBJ/.config"
+          if [ -f common/scripts/config ]; then
+            common/scripts/config --file "$OBJ/.config" --disable RUST --disable TRIM_UNUSED_KSYMS || true
+          fi
+          mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ -j"$(nproc)")
+          "${mk[@]}" olddefconfig || { echo "::warning::Re-Kernel: olddefconfig failed, skipping"; exit 0; }
+          "${mk[@]}" modules_prepare || { echo "::warning::Re-Kernel: modules_prepare failed, skipping"; exit 0; }
+          echo "$krel" > "$OBJ/include/config/kernel.release"
+          printf '#define UTS_RELEASE "%s"\n' "$krel" > "$OBJ/include/generated/utsrelease.h"
+          sv="$(find "bazel-bin/common/${KTARGET:-kernel_aarch64}" out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$sv" ] && cp "$sv" "$OBJ/Module.symvers" || echo "::warning::Re-Kernel: no symvers, core symbols unversioned"
+          if ! "${mk[@]}" M="$REK" KBUILD_MODPOST_WARN=1 modules; then echo "::warning::Re-Kernel: module build failed (vendor-hook mismatch on this KMI?); skipping, kernel zip unaffected"; exit 0; fi
+          ko="$(find "$REK" -name 'rekernel*.ko' -type f | head -n1 || true)"
+          [ -n "$ko" ] || { echo "::warning::Re-Kernel: no .ko produced, skipping"; exit 0; }
+          llvm-strip --strip-debug "$ko" 2>/dev/null || true
+          echo "[+] built $(basename "$ko")  vermagic: $(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
+          PKG="$GITHUB_WORKSPACE/rekernel_pkg"; rm -rf "$PKG"; mkdir -p "$PKG"
+          cp -a "$LOADER/." "$PKG/"
+          cp "$ko" "$PKG/rekernel-${krel}.ko"
+          sed -i "s|@KREL@|${krel}|g; s|@VC@|$(date +%Y%m%d)|g" "$PKG/module.prop.in"
+          mv "$PKG/module.prop.in" "$PKG/module.prop"
+          ZIP="$GITHUB_WORKSPACE/Re-Kernel-${krel}-DevDcS.zip"
+          (cd "$PKG" && zip -rqX "$ZIP" .)
+          echo "[+] packaged $(basename "$ZIP")"
+
+      - name: Bundle everything into one download
+        id: bundle
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          TAG="${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}${{ inputs.page_size == '16k' && '-16k' || '' }}-${{ matrix.root_variant }}"
+          B="$GITHUB_WORKSPACE/bundle"; rm -rf "$B"; mkdir -p "$B"
+          (cd AnyKernel3 && zip -qr9 "$B/$TAG-Mosey-AnyKernel3.zip" .)
+          for z in *-Mosey-enabler.zip *-Mosey-wonder.zip Re-Kernel-*-DevDcS.zip; do if [ -f "$z" ]; then cp -f "$z" "$B/"; fi; done
+          for a in managers/*.apk; do if [ -f "$a" ]; then cp -f "$a" "$B/${{ matrix.root_variant }}-Manager-$(basename "$a")"; fi; done
+          [ -f BuildInfo.txt ] && cp -f BuildInfo.txt "$B/$TAG-BuildInfo.txt" || true
+          for d in mosey_out:Mosey-companion kpm_out:KPM metamodule_out:Hybrid wifi_modules:wifi_modules; do
+            src=${d%%:*}; dst=${d#*:}
+            if [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ]; then cp -a "$src" "$B/$dst"; fi
+          done
+          { echo "$TAG - built $(date -u '+%F %T UTC') by @Dev_DcS"
+            echo
+            echo "$TAG-Mosey-AnyKernel3.zip  flash this one (KernelSU manager / recovery) - it is the kernel"
+            ls "$B" | grep -E 'Mosey-(enabler|wonder)\.zip$' | sed 's/$/  root module, install from the manager/' || true
+            ls "$B" | grep -E '^Re-Kernel.*\.zip$' | sed 's/$/  root module, install from the manager/' || true
+            ls "$B" | grep -E 'Manager-.*\.apk$' | sed 's/$/  manager app/' || true
+            [ -d "$B/KPM" ] && echo "KPM/  KPatch runtime + vendored .kpm" || true
+            [ -d "$B/Hybrid" ] && echo "Hybrid/  metamodule zip(s)" || true
+            [ -d "$B/wifi_modules" ] && echo "wifi_modules/  USB Wi-Fi .ko + firmware + load-wifi.sh" || true
+            [ -d "$B/Mosey-companion" ] && echo "Mosey-companion/  companion files" || true
+            echo "$TAG-BuildInfo.txt  what went into this build"
+          } > "$B/README.txt"
+          rm -f "$TAG-Mosey-All.zip" && (cd bundle && zip -qr9 "../$TAG-Mosey-All.zip" .)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "[+] bundle:"; (cd "$B" && ls -la)
+
+      - name: Upload the one bundle (download = one zip with everything in it)
+        uses: actions/upload-artifact@v7
+        with:
+          name: "${{ steps.bundle.outputs.tag }}-Mosey-All"
+          path: bundle/*
+          if-no-files-found: error
+
+      - name: Publish as release assets (every file downloads as-is, nothing wrapped)
+        if: ${{ vars.PUBLISH_RELEASE != 'false' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          REL="build-${{ github.run_number }}"
+          TAG="${{ steps.bundle.outputs.tag }}"
+          gh release view "$REL" >/dev/null 2>&1 || gh release create "$REL" --prerelease --target "$GITHUB_SHA" \
+            --title "Kernel build #${{ github.run_number }} ($(date -u +%F))" \
+            --notes "Built by run ${{ github.run_id }}. Every asset downloads as-is: *-AnyKernel3.zip is the flashable kernel, *-All.zip has everything from that variant." || true
+          sleep 3
+          gh release upload "$REL" "$TAG-Mosey-All.zip" bundle/*.zip bundle/*.apk bundle/*-BuildInfo.txt --clobber \
+            || echo "::warning::release upload failed - the artifacts above still have everything"
