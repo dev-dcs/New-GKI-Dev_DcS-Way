@@ -28,10 +28,9 @@
 
 ## Not checked
 
+- Never run on GitHub: needs the core fork pushed first
 - SUSFS 2.4 patches against the WildKernels feature patches (the apply step dry-runs and stops with a clear error)
 - ReVector's Gradle build on the runner
-
-- Never run on GitHub: needs the core fork pushed first
 - Hybrid Mount built-in against the KMI check step (it patches inode ops; the KMI step will tell)
 
 @Dev_DcS
