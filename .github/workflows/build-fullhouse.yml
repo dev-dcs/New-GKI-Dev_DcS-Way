@@ -722,6 +722,8 @@ jobs:
 
       - name: Fetch WildKernels Patches, SUSFS (${{ matrix.susfs_branch }}), and Mosey Extended
         shell: bash
+        env:
+          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
           cd kernel_workspace
           V_WILD="$GITHUB_WORKSPACE/sources/wild_patches"
@@ -731,31 +733,25 @@ jobs:
           else
             git clone --depth=1 https://github.com/WildKernels/kernel_patches.git wild_patches
           fi
-          V_SUSFS="$GITHUB_WORKSPACE/sources/susfs4ksu"
-          SUSFS_KPATCH="50_add_susfs_in_${{ matrix.susfs_branch }}.patch"
-          if [ "${{ matrix.root_variant }}" = "FullHouse" ] && [ -f "$V_SUSFS/kernel_patches/$SUSFS_KPATCH" ]; then
-            echo "[+] Using vendored susfs4ksu from repo (FinaSU-pinned v2.3.0, $SUSFS_KPATCH)"
-            rm -rf susfs4ksu && cp -a "$V_SUSFS" susfs4ksu
-          else
+
             if ! git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu; then
               git clone --depth=1 -b "${{ matrix.susfs_branch }}" https://github.com/ShirkNeko/susfs4ksu.git susfs4ksu || { echo "::error::susfs4ksu would not clone from either mirror"; exit 1; }
             fi
             case "${{ matrix.susfs_branch }}" in
-              gki-android14-6.1)  SUSFS_PIN="b57ed1998b82c4e3a2a81cdbf11172a560979c40" ;;
-              gki-android15-6.6)  SUSFS_PIN="4a4cb1be85a4694372d3efb9420de69982eac29a" ;;
-              gki-android16-6.12) SUSFS_PIN="9c9f19d8395693327c78df36569b44e94c187b8a" ;;
+              gki-android14-6.1)  SUSFS_PIN="69b8e734920b8f9ed885ab8d112969719698e242" ;;
+              gki-android15-6.6)  SUSFS_PIN="ec03d0c73b821afa1d5037d6d493216f59744fcb" ;;
+              gki-android16-6.12) SUSFS_PIN="395a8c0c88d348e9fe7c14f66a456fde4653287c" ;;
               *)                  SUSFS_PIN="" ;;
             esac
-            if [ "${{ matrix.root_variant }}" = "FullHouse" ] && [ -d susfs4ksu/.git ] && [ -n "$SUSFS_PIN" ]; then
+            if [ -z "${SUSFS_REF:-}" ] && [ -d susfs4ksu/.git ] && [ -n "$SUSFS_PIN" ]; then
               git -C susfs4ksu fetch --unshallow 2>/dev/null || git -C susfs4ksu fetch --depth=100 origin "${{ matrix.susfs_branch }}" 2>/dev/null || true
               if git -C susfs4ksu checkout -q "$SUSFS_PIN" 2>/dev/null; then
-                echo "[+] SUSFS pinned to FinaSU-compatible commit ${SUSFS_PIN:0:10}"
+                echo "[+] SUSFS pinned to v2.4.0 ${SUSFS_PIN:0:10} (matches the FullHouse driver)"
               else
-                echo "::error::could not pin SUSFS to $SUSFS_PIN - FinaSU on branch-tip susfs is a bootloop risk, not a warning"
+                echo "::error::could not pin SUSFS to v2.4.0 $SUSFS_PIN - the driver expects 2.4.0 call sites; another version hides nothing or bootloops"
                 exit 1
               fi
             fi
-          fi
           git clone --depth=1 https://github.com/thelok1s/mosey-extended.git mosey_extended \
             || echo "::warning::mosey-extended would not clone - no later step reads it, carrying on"
 
@@ -1278,6 +1274,7 @@ jobs:
             set_kconfig CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
             set_kconfig CONFIG_KSU_SUSFS_OPEN_REDIRECT y
             set_kconfig CONFIG_KSU_SUSFS_SUS_MAP y
+            set_kconfig CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER y
             set_kconfig CONFIG_KSU_HOOK_SUSFS_INLINE y
             set_kconfig CONFIG_KSU_HOOK_TRACEPOINT n
           fi
