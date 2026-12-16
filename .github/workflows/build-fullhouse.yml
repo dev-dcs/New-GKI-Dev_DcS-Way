@@ -440,9 +440,106 @@ jobs:
               out.write(f"matrix={matrix_json}\n")
           EOF
 
+  build-app:
+    name: "FullHouse app + ksud (root ${{ inputs.fh_root }})"
+    needs: generate-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      signed: ${{ steps.app.outputs.signed }}
+    steps:
+      - name: Clone FullHouse core (${{ inputs.core }})
+        shell: bash
+        env:
+          FH_CORE: ${{ inputs.core }}
+          FH_TOKEN: ${{ secrets.FULLHOUSE_TOKEN }}
+        run: |
+          REPO="${FH_CORE%%@*}"
+          REF=""
+          case "$FH_CORE" in *@*) REF="${FH_CORE#*@}" ;; esac
+          AUTH=()
+          if [ -n "$FH_TOKEN" ]; then
+            AUTH=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FH_TOKEN" | base64 -w0)")
+          fi
+          git "${AUTH[@]}" clone "https://github.com/${REPO}.git" core || { echo "::error::could not clone $REPO (private? add the FULLHOUSE_TOKEN secret)"; exit 1; }
+          if [ -n "$REF" ]; then git -C core checkout -q "$REF" || { echo "::error::ref '$REF' not found in $REPO"; exit 1; }; fi
+          [ -x core/fullhouse/native/build-all.sh ] || { echo "::error::core has no fullhouse/ app project"; exit 1; }
+          echo "[+] core @ $(git -C core rev-parse --short HEAD)"
+
+      - name: Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Rust for Android
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Build ksud and the kernel JNI library (FH_ROOT ${{ inputs.fh_root }})
+        shell: bash
+        env:
+          FH_ROOT: ${{ inputs.fh_root }}
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          [ -d "$ANDROID_NDK_HOME" ] || { echo "::error::no NDK on the runner"; exit 1; }
+          core/fullhouse/native/build-all.sh
+          grep -qF "${FH_ROOT}/modules" < <(strings core/fullhouse/app/src/main/jniLibs/arm64-v8a/libksud.so) \
+            || { echo "::error::ksud does not carry FH_ROOT ${FH_ROOT}"; exit 1; }
+          echo "[+] ksud built for ${FH_ROOT}"
+
+      - name: Build and sign the FullHouse app
+        id: app
+        shell: bash
+        env:
+          FH_ROOT: ${{ inputs.fh_root }}
+          KS_B64: ${{ secrets.FULLHOUSE_KEYSTORE_B64 }}
+          FH_KEYSTORE_PASSWORD: ${{ secrets.FULLHOUSE_KEYSTORE_PASSWORD }}
+          FH_KEY_ALIAS: ${{ secrets.FULLHOUSE_KEY_ALIAS }}
+          FH_KEY_PASSWORD: ${{ secrets.FULLHOUSE_KEY_PASSWORD }}
+        run: |
+          mkdir -p app_out
+          if [ -z "$KS_B64" ] || [ -z "$FH_KEYSTORE_PASSWORD" ] || [ -z "$FH_KEY_ALIAS" ]; then
+            echo "::warning::FULLHOUSE_KEYSTORE_B64 / _PASSWORD / FULLHOUSE_KEY_ALIAS secrets missing - the app is not built (the kernel only trusts your key)"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          export FH_KEYSTORE_FILE="$RUNNER_TEMP/fullhouse.jks"
+          printf '%s' "$KS_B64" | base64 -d > "$FH_KEYSTORE_FILE"
+          export FH_KEY_PASSWORD="${FH_KEY_PASSWORD:-$FH_KEYSTORE_PASSWORD}"
+          export FH_VERSION_CODE="$((1000 + ${{ github.run_number }}))"
+          export FH_VERSION_NAME="0.2.${{ github.run_number }}"
+          cd core/fullhouse
+          ./gradlew assembleRelease --no-daemon --stacktrace
+          APK=app/build/outputs/apk/release/app-release.apk
+          BT="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          WANT="$(sed -n 's/^KSU_EXPECTED_HASH := //p' ../kernel/Kbuild)"
+          WANT2="$(sed -n 's/^KSU_EXPECTED_HASH2 := //p' ../kernel/Kbuild)"
+          GOT="$("$BT/apksigner" verify --print-certs "$APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          if [ "$GOT" != "$WANT" ] && [ "$GOT" != "$WANT2" ]; then
+            echo "::error::the app is signed with $GOT but the kernel trusts $WANT / $WANT2 - wrong keystore secret"
+            exit 1
+          fi
+          cp "$APK" "$GITHUB_WORKSPACE/app_out/FullHouse-${FH_VERSION_NAME}.apk"
+          rm -f "$FH_KEYSTORE_FILE"
+          echo "[+] FullHouse ${FH_VERSION_NAME} signed with the kernel's trusted key"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the app
+        if: ${{ steps.app.outputs.signed == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: FullHouse-app
+          path: app_out/*.apk
+          if-no-files-found: error
+
   build-all-versions-mosey:
     name: "Build ${{ matrix.kernel_version }} (${{ matrix.lts_version }} | KMI ${{ matrix.kmi_generation }} | ${{ matrix.root_variant }} + Mosey)"
-    needs: generate-matrix
+    needs: [generate-matrix, build-app]
+    if: ${{ !cancelled() && needs.generate-matrix.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -1926,6 +2023,28 @@ jobs:
           (cd "$PKG" && zip -rqX "$ZIP" .)
           echo "[+] packaged $(basename "$ZIP")"
 
+      - name: Fetch the FullHouse app built in this run
+        if: ${{ needs.build-app.outputs.signed == 'true' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: FullHouse-app
+          path: managers
+
+      - name: Fetch house chips (Treat Wheel, ReVector)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p house_chips
+          for repo in PerformanC/Treat-Wheel-Zygisk elrant/ReVector; do
+            if gh release download --repo "$repo" --pattern '*.zip' --dir house_chips 2>/dev/null; then
+              echo "[+] $repo: latest release zip fetched"
+            else
+              echo "::warning::$repo has no zip in its latest release - install it by hand"
+            fi
+          done
+
       - name: Bundle everything into one download
         id: bundle
         shell: bash
@@ -1935,9 +2054,9 @@ jobs:
           B="$GITHUB_WORKSPACE/bundle"; rm -rf "$B"; mkdir -p "$B"
           (cd AnyKernel3 && zip -qr9 "$B/$TAG-Mosey-AnyKernel3.zip" .)
           for z in *-Mosey-enabler.zip *-Mosey-wonder.zip Re-Kernel-*-DevDcS.zip; do if [ -f "$z" ]; then cp -f "$z" "$B/"; fi; done
-          for a in managers/*.apk; do if [ -f "$a" ]; then cp -f "$a" "$B/${{ matrix.root_variant }}-Manager-$(basename "$a")"; fi; done
+          for a in managers/*.apk; do if [ -f "$a" ]; then cp -f "$a" "$B/$(basename "$a")"; fi; done
           [ -f BuildInfo.txt ] && cp -f BuildInfo.txt "$B/$TAG-BuildInfo.txt" || true
-          for d in mosey_out:Mosey-companion kpm_out:KPM metamodule_out:Hybrid wifi_modules:wifi_modules; do
+          for d in mosey_out:Mosey-companion kpm_out:KPM metamodule_out:Hybrid house_chips:house-chips wifi_modules:wifi_modules; do
             src=${d%%:*}; dst=${d#*:}
             if [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ]; then cp -a "$src" "$B/$dst"; fi
           done
@@ -1946,7 +2065,8 @@ jobs:
             echo "$TAG-Mosey-AnyKernel3.zip  flash this one (KernelSU manager / recovery) - it is the kernel"
             ls "$B" | grep -E 'Mosey-(enabler|wonder)\.zip$' | sed 's/$/  root module, install from the manager/' || true
             ls "$B" | grep -E '^Re-Kernel.*\.zip$' | sed 's/$/  root module, install from the manager/' || true
-            ls "$B" | grep -E 'Manager-.*\.apk$' | sed 's/$/  manager app/' || true
+            ls "$B" | grep -E '^FullHouse-.*\.apk$' | sed 's/$/  FullHouse app (the manager) - install before rebooting into the kernel/' || true
+            [ -d "$B/house-chips" ] && echo "house-chips/  Treat Wheel + ReVector, install from the FullHouse app" || true
             [ -d "$B/KPM" ] && echo "KPM/  KPatch runtime + vendored .kpm" || true
             [ -d "$B/Hybrid" ] && echo "Hybrid/  metamodule zip(s)" || true
             [ -d "$B/wifi_modules" ] && echo "wifi_modules/  USB Wi-Fi .ko + firmware + load-wifi.sh" || true
@@ -1979,3 +2099,41 @@ jobs:
           sleep 3
           gh release upload "$REL" "$TAG-Mosey-All.zip" bundle/*.zip bundle/*.apk bundle/*-BuildInfo.txt --clobber \
             || echo "::warning::release upload failed - the artifacts above still have everything"
+
+  integrity-bundle:
+    name: "Integrity Tools bundle (once per run)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Fetch & bundle Integrity Tools (Integrity_Tools.zip)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          chmod +x scripts/fetch_integrity_tools.sh 2>/dev/null || true
+          if ! bash scripts/fetch_integrity_tools.sh "$GITHUB_WORKSPACE/Integrity_Tools" "$GITHUB_WORKSPACE"; then
+            echo "::warning::Integrity tools fetch failed (kernel zip unaffected)"; exit 0
+          fi
+          cd "$GITHUB_WORKSPACE"
+          rm -f Integrity_Tools.zip
+          zip -rqX Integrity_Tools.zip Integrity_Tools || true
+
+      - name: Upload Integrity Tools (folder contents, one zip)
+        if: ${{ hashFiles('Integrity_Tools/**') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: Integrity_Tools
+          path: Integrity_Tools/*
+
+      - name: Attach Integrity Tools to the release
+        if: ${{ vars.PUBLISH_RELEASE != 'false' && hashFiles('Integrity_Tools.zip') != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REL="build-${{ github.run_number }}"
+          for i in 1 2 3 4 5 6; do gh release view "$REL" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$REL" Integrity_Tools.zip --clobber || echo "::warning::no release to attach to yet (kernel job still running, or releases are off)"
