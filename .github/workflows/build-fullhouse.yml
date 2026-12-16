@@ -470,7 +470,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Rust for Android
         shell: bash
@@ -527,6 +527,41 @@ jobs:
           rm -f "$FH_KEYSTORE_FILE"
           echo "[+] FullHouse ${FH_VERSION_NAME} signed with the kernel's trusted key"
           echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build Treat Wheel payload (FullHouse fork)
+        shell: bash
+        env:
+          FH_ROOT: ${{ inputs.fh_root }}
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          mkdir -p payload_out
+          make -C core/payloads/treat_wheel release ARCHS="arm64-v8a armeabi-v7a" FH_ROOT="$FH_ROOT" IS_GITHUB_ACTION=true
+          cp core/payloads/treat_wheel/build/TreatWheel.zip payload_out/TreatWheel-FullHouse.zip
+          echo "[+] Treat Wheel payload built"
+
+      - name: Build ReVector payload (pinned upstream + FullHouse patches)
+        id: revector
+        continue-on-error: true
+        shell: bash
+        env:
+          FH_ROOT: ${{ inputs.fh_root }}
+        run: |
+          sudo apt-get install -y -qq ninja-build >/dev/null
+          rm -rf "$ANDROID_HOME/cmake"
+          core/payloads/revector/build.sh "$RUNNER_TEMP/revector" "$GITHUB_WORKSPACE/revector_out"
+          cp revector_out/ReVector-v*-Release.zip payload_out/
+
+      - name: ReVector build note
+        if: ${{ steps.revector.outcome == 'failure' }}
+        shell: bash
+        run: echo "::warning::ReVector payload did not build - the bundle ships without it, see the step log"
+
+      - name: Upload payloads
+        uses: actions/upload-artifact@v7
+        with:
+          name: FullHouse-payloads
+          path: payload_out/*.zip
+          if-no-files-found: warn
 
       - name: Upload the app
         if: ${{ steps.app.outputs.signed == 'true' }}
@@ -2031,19 +2066,12 @@ jobs:
           name: FullHouse-app
           path: managers
 
-      - name: Fetch house chips (Treat Wheel, ReVector)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p house_chips
-          for repo in PerformanC/Treat-Wheel-Zygisk elrant/ReVector; do
-            if gh release download --repo "$repo" --pattern '*.zip' --dir house_chips 2>/dev/null; then
-              echo "[+] $repo: latest release zip fetched"
-            else
-              echo "::warning::$repo has no zip in its latest release - install it by hand"
-            fi
-          done
+      - name: Fetch house chips built in this run (Treat Wheel, ReVector)
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: FullHouse-payloads
+          path: house_chips
 
       - name: Bundle everything into one download
         id: bundle
@@ -2066,7 +2094,7 @@ jobs:
             ls "$B" | grep -E 'Mosey-(enabler|wonder)\.zip$' | sed 's/$/  root module, install from the manager/' || true
             ls "$B" | grep -E '^Re-Kernel.*\.zip$' | sed 's/$/  root module, install from the manager/' || true
             ls "$B" | grep -E '^FullHouse-.*\.apk$' | sed 's/$/  FullHouse app (the manager) - install before rebooting into the kernel/' || true
-            [ -d "$B/house-chips" ] && echo "house-chips/  Treat Wheel + ReVector, install from the FullHouse app" || true
+            [ -d "$B/house-chips" ] && echo "house-chips/  Treat Wheel + ReVector payloads, built from the FullHouse fork - install from the FullHouse app (Chips)" || true
             [ -d "$B/KPM" ] && echo "KPM/  KPatch runtime + vendored .kpm" || true
             [ -d "$B/Hybrid" ] && echo "Hybrid/  metamodule zip(s)" || true
             [ -d "$B/wifi_modules" ] && echo "wifi_modules/  USB Wi-Fi .ko + firmware + load-wifi.sh" || true
