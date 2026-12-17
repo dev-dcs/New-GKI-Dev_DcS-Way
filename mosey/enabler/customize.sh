@@ -194,6 +194,12 @@ fi
 # service.sh 会作为 fallback 直接启动 mosey_server
 # MoseyApp 会通过 property_set("ctl.start", "mosey_server") 启动服务。
 
+if [ -f "$MODPATH/wonder-mac.sh" ] && [ -f "$MODPATH/wonder_mosey_wild.ko" ]; then
+    . "$MODPATH/wonder-mac.sh"
+    ui_print "- wonder0 MAC: $(wonder_mac "$MODPATH")"
+    ui_print "  change it in /data/adb/modules/$(grep_prop id "$MODPATH/module.prop")/mac_addr"
+fi
+
 # ========== 完成 ==========
 ui_print ""
 ui_print "[✓] Installation structure ready!"

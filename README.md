@@ -77,11 +77,9 @@ still ships them as one zipped artifact. The shared step lives in
 
 - `*-AnyKernel3.zip` — the kernel (recovery / AnyKernel3).
 - `*-Mosey-enabler.zip` — Quick Share AirDrop module.
-  The shim APKs are not kept in this repo. Host `MoseyBridgeShim-privapp.apk` and
-  `MoseyBridgeShim-payload.apk` somewhere you control (a Release here works) and
-  set the repository variable `MOSEY_SHIM_BASE` to that folder URL. Without it
-  the build only warns and the module ships without the shim, so AirDrop cannot
-  start.
+  The shim APKs (feelliao, GPLv2) live in `mosey/enabler/` with their sha256
+  pinned in `blobs.manifest`, so every build packs them. `MOSEY_SHIM_BASE` is only
+  needed to pull a newer shim from somewhere else.
 - `*-Manager` — the root manager APK for the root you built.
 - `*-NoMount` — NoMount module, version-matched to the kernel.
 

@@ -137,9 +137,9 @@ on:
           - disabled
         default: both
       mosey_mac_addr:
-        description: "Default Locally-Administered MAC for Mosey wonder0 (NL80211 vendor subcmd 5)"
+        description: "Default Locally-Administered MAC for Mosey wonder0 (NL80211 vendor subcmd 5). Empty: a Pixel-based MAC is made on the phone"
         type: string
-        default: "6a:b0:5d:c7:27:3d"
+        default: ""
       enable_nlmon:
         description: "Enable CONFIG_NLMON=y (nlmon0 netlink pcap capture for Mosey debugging)"
         type: boolean
@@ -191,10 +191,10 @@ jobs:
           if not re.fullmatch(r"[A-Za-z0-9._/-]*", susfs_ref):
               refuse(f"susfs_ref '{susfs_ref}' does not look like a commit, tag or branch name")
           mosey_mac = os.environ.get("MOSEY_MAC")
-          if mosey_mac is not None:
+          if mosey_mac:
               first = int(mosey_mac[:2], 16) if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mosey_mac) else None
               if first is None or first & 1 or not first & 2:
-                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d")
+                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d, or empty for a Pixel-based one")
           if req_root == "All":
               roots = ["KernelSU-Next", "KernelSU", "SukiSU-Ultra", "BakaSU", "KowSU"]
           else:
@@ -1202,8 +1202,9 @@ jobs:
               exit 0
             fi
             KO="$MODDIR/wonder_mosey_wild.ko"
-            if [ -s "$MODDIR/mac_addr" ]; then
-              set -- "$KO" "mac_addr=$(head -n1 "$MODDIR/mac_addr")"
+            . "$MODDIR/wonder-mac.sh"
+            if mac="$(wonder_mac "$MODDIR")"; then
+              set -- "$KO" "mac_addr=$mac"
             else
               set -- "$KO"
             fi
@@ -1228,7 +1229,8 @@ jobs:
             ui_print "! cfg80211 isn't loaded right now. It normally comes"
             ui_print "! with the Wi-Fi driver, the phy loads once it is."
           fi
-          ui_print "- MAC: $(head -n1 "$MODPATH/mac_addr" 2>/dev/null)"
+          . "$MODPATH/wonder-mac.sh"
+          ui_print "- MAC: $(wonder_mac "$MODPATH")"
           ui_print "  change it in /data/adb/modules/mosey_wonder/mac_addr"
           CUST_EOF
             cat > "$PKG/META-INF/com/google/android/update-binary" <<'UB_EOF'
@@ -1260,7 +1262,8 @@ jobs:
           fi
 
           cp "$ko" "$PKG/wonder_mosey_wild.ko"
-          echo "$MOSEY_MAC" > "$PKG/mac_addr"
+          cp "$GITHUB_WORKSPACE/mosey/wonder-mac.sh" "$PKG/wonder-mac.sh"
+          if [ -n "$MOSEY_MAC" ]; then echo "$MOSEY_MAC" > "$PKG/mac_addr"; else : > "$PKG/mac_addr"; fi
           for s in post-fs-data.sh wonder-load.sh service.sh post-mount.sh boot-completed.sh                    customize.sh uninstall.sh action.sh mosey-control.sh                    META-INF/com/google/android/update-binary; do
             [ -f "$PKG/$s" ] && chmod 0755 "$PKG/$s"
           done
@@ -1350,7 +1353,7 @@ jobs:
           Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
           NTSync (/dev/ntsync): $(cfg_state NTSYNC)
           DroidSpaces-OSS: $(cfg_state SYSVIPC)
-          Mosey Extended Mode: ${MOSEY_STATE} (MAC: ${MOSEY_MAC})
+          Mosey Extended Mode: ${MOSEY_STATE} (MAC: ${MOSEY_MAC:-Pixel-based, made on the phone})
           NLMON Capture: $(cfg_state NLMON)
           Module Check Bypass: ${{ inputs.allow_version_mismatch }}
           AnyKernel3: ${AK3_COMMIT}

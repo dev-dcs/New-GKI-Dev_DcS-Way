@@ -107,7 +107,7 @@ DroidSpaces-OSS: $(cfg_state SYSVIPC)
 Container CPU/pids limits: $(cfg_state CFS_BANDWIDTH)
 Boot-state spoof: $(cfg_state DEVDCS_BOOTSTATE_SPOOF)
 shell->su SELinux hide: $(cfg_state SELINUX_HIDE_SHELL_SU_TRANS)
-Mosey wonder module: $(state_of mosey) (MAC: ${MOSEY_MAC:-default})
+Mosey wonder module: $(state_of mosey) (MAC: ${MOSEY_MAC:-Pixel-based, made on the phone})
 NLMON Capture: $(cfg_state NLMON)
 Module Check Bypass: $(state_of mismatch)
 AnyKernel3: ${AK3_COMMIT}

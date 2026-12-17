@@ -195,10 +195,10 @@ jobs:
           if not re.fullmatch(r"[A-Za-z0-9._/-]*", susfs_ref):
               refuse(f"susfs_ref '{susfs_ref}' does not look like a commit, tag or branch name")
           mosey_mac = os.environ.get("MOSEY_MAC")
-          if mosey_mac is not None:
+          if mosey_mac:
               first = int(mosey_mac[:2], 16) if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mosey_mac) else None
               if first is None or first & 1 or not first & 2:
-                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d")
+                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d, or empty for a Pixel-based one")
           if req_root == "All":
               roots = ["KernelSU-Next", "KernelSU", "BakaSU"]
           else:

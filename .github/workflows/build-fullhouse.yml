@@ -18,7 +18,7 @@ on:
           - android15-6.6
           - android14-6.1
           - all
-        default: android15-6.6
+        default: all
       gki_lts_version:
         description: "Sublevel: 'All' builds every released sublevel on the family's KMI generation, 'LTS' just the branch tip, or the last digits of a specific one (e.g. 150)"
         type: string
@@ -117,9 +117,9 @@ on:
           - both
         default: both
       mosey_mac_addr:
-        description: "Default Locally-Administered MAC for Mosey wonder0 (NL80211 vendor subcmd 5)"
+        description: "Default Locally-Administered MAC for Mosey wonder0 (NL80211 vendor subcmd 5). Empty: a Pixel-based MAC is made on the phone"
         type: string
-        default: "6a:b0:5d:c7:27:3d"
+        default: ""
       enable_nlmon:
         description: "Enable CONFIG_NLMON=y (nlmon0 netlink pcap capture for Mosey debugging)"
         type: boolean
@@ -186,10 +186,10 @@ jobs:
           if not re.fullmatch(r"[A-Za-z0-9._/-]*", susfs_ref):
               refuse(f"susfs_ref '{susfs_ref}' does not look like a commit, tag or branch name")
           mosey_mac = os.environ.get("MOSEY_MAC")
-          if mosey_mac is not None:
+          if mosey_mac:
               first = int(mosey_mac[:2], 16) if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", mosey_mac) else None
               if first is None or first & 1 or not first & 2:
-                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d")
+                  refuse(f"mosey_mac_addr '{mosey_mac}' has to be a unicast, locally administered MAC like 6a:b0:5d:c7:27:3d, or empty for a Pixel-based one")
           roots = [req_root]
           core = os.environ.get("FH_CORE", "")
           if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(@[A-Za-z0-9._/-]+)?", core):
@@ -447,8 +447,10 @@ jobs:
     timeout-minutes: 90
     outputs:
       signed: ${{ steps.app.outputs.signed }}
+      core_sha: ${{ steps.core.outputs.sha }}
     steps:
       - name: Clone FullHouse core (${{ inputs.core }})
+        id: core
         shell: bash
         env:
           FH_CORE: ${{ inputs.core }}
@@ -465,6 +467,7 @@ jobs:
           if [ -n "$REF" ]; then git -C core checkout -q "$REF" || { echo "::error::ref '$REF' not found in $REPO"; exit 1; }; fi
           [ -f core/fullhouse/native/build-all.sh ] || { echo "::error::core has no fullhouse/ app project"; exit 1; }
           echo "[+] core @ $(git -C core rev-parse --short HEAD)"
+          echo "sha=$(git -C core rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Java 21
         uses: actions/setup-java@v5
@@ -508,7 +511,8 @@ jobs:
             exit 0
           fi
           export FH_KEYSTORE_FILE="$RUNNER_TEMP/fullhouse.jks"
-          printf '%s' "$KS_B64" | base64 -d > "$FH_KEYSTORE_FILE"
+          trap 'rm -f "$FH_KEYSTORE_FILE"' EXIT
+          (umask 077; printf '%s' "$KS_B64" | base64 -d > "$FH_KEYSTORE_FILE")
           export FH_KEY_PASSWORD="${FH_KEY_PASSWORD:-$FH_KEYSTORE_PASSWORD}"
           export FH_VERSION_CODE="$((1000 + ${{ github.run_number }}))"
           export FH_VERSION_NAME="0.2.${{ github.run_number }}"
@@ -531,7 +535,6 @@ jobs:
           fi
           [ -n "$SIGNED" ] || echo "::warning::apksigner printed no certificate digest; the keystore itself matches the kernel's trusted key"
           cp "$APK" "$GITHUB_WORKSPACE/app_out/FullHouse-${FH_VERSION_NAME}.apk"
-          rm -f "$FH_KEYSTORE_FILE"
           echo "[+] FullHouse ${FH_VERSION_NAME} signed with the kernel's trusted key"
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
@@ -564,6 +567,13 @@ jobs:
         if: ${{ !cancelled() && steps.revector.outcome == 'failure' }}
         shell: bash
         run: echo "::warning::ReVector payload did not build - the bundle ships without it, see the step log"
+
+      - name: Pack the phone test tools
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p payload_out
+          zip -j payload_out/FullHouse-tools.zip core/fullhouse/tools/fh-check.sh core/fullhouse/tools/baseline.sh
 
       - name: Upload payloads
         if: ${{ !cancelled() }}
@@ -771,6 +781,7 @@ jobs:
           FH_CORE: ${{ inputs.core }}
           FH_ROOT_IN: ${{ inputs.fh_root }}
           FH_TOKEN: ${{ secrets.FULLHOUSE_TOKEN }}
+          FH_PIN: ${{ needs.build-app.outputs.core_sha }}
         run: |
           cd kernel_workspace
           DRIVERS_DIR="common/drivers"
@@ -786,7 +797,11 @@ jobs:
           fi
           echo "[+] Cloning FullHouse core ${REPO}${REF:+ @ $REF}"
           git "${AUTH[@]}" clone "$URL" FullHouse || { echo "::error::could not clone $URL (private? add the FULLHOUSE_TOKEN secret)"; exit 1; }
-          if [ -n "$REF" ]; then
+          if [[ "$FH_PIN" =~ ^[0-9a-f]{40}$ ]]; then
+            git -C FullHouse checkout -q "$FH_PIN" || { echo "::error::commit $FH_PIN (the one the app was built from) not found in $REPO"; exit 1; }
+            echo "[+] Pinned to the app job's commit"
+          elif [ -n "$REF" ]; then
+            echo "::warning::the app job gave no core commit; building from '$REF' as it is now"
             git -C FullHouse checkout -q "$REF" || { echo "::error::ref '$REF' not found in $REPO"; exit 1; }
           fi
           echo "[+] FullHouse core @ $(git -C FullHouse rev-parse --short HEAD) ($(git -C FullHouse rev-list --count HEAD) commits)"
@@ -1724,8 +1739,9 @@ jobs:
               exit 0
             fi
             KO="$MODDIR/wonder_mosey_wild.ko"
-            if [ -s "$MODDIR/mac_addr" ]; then
-              set -- "$KO" "mac_addr=$(head -n1 "$MODDIR/mac_addr")"
+            . "$MODDIR/wonder-mac.sh"
+            if mac="$(wonder_mac "$MODDIR")"; then
+              set -- "$KO" "mac_addr=$mac"
             else
               set -- "$KO"
             fi
@@ -1750,7 +1766,8 @@ jobs:
             ui_print "! cfg80211 isn't loaded right now. It normally comes"
             ui_print "! with the Wi-Fi driver, the phy loads once it is."
           fi
-          ui_print "- MAC: $(head -n1 "$MODPATH/mac_addr" 2>/dev/null)"
+          . "$MODPATH/wonder-mac.sh"
+          ui_print "- MAC: $(wonder_mac "$MODPATH")"
           ui_print "  change it in /data/adb/modules/mosey_wonder/mac_addr"
           CUST_EOF
             cat > "$PKG/META-INF/com/google/android/update-binary" <<'UB_EOF'
@@ -1779,7 +1796,8 @@ jobs:
           fi
 
           cp "$ko" "$PKG/wonder_mosey_wild.ko"
-          echo "$MOSEY_MAC" > "$PKG/mac_addr"
+          cp "$GITHUB_WORKSPACE/mosey/wonder-mac.sh" "$PKG/wonder-mac.sh"
+          if [ -n "$MOSEY_MAC" ]; then echo "$MOSEY_MAC" > "$PKG/mac_addr"; else : > "$PKG/mac_addr"; fi
           for s in post-fs-data.sh wonder-load.sh service.sh post-mount.sh boot-completed.sh                    customize.sh uninstall.sh action.sh mosey-control.sh                    META-INF/com/google/android/update-binary; do
             [ -f "$PKG/$s" ] && chmod 0755 "$PKG/$s"
           done
@@ -1896,7 +1914,7 @@ jobs:
           Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
           NTSync (/dev/ntsync): $(cfg_state NTSYNC)
           DroidSpaces-OSS: $(cfg_state SYSVIPC)
-          Mosey Extended Mode: ${MOSEY_STATE} (MAC: ${MOSEY_MAC})
+          Mosey Extended Mode: ${MOSEY_STATE} (MAC: ${MOSEY_MAC:-Pixel-based, made on the phone})
           NLMON Capture: $(cfg_state NLMON)
           Module Check Bypass: ${{ inputs.allow_version_mismatch }}
           shell->su SELinux hide: $(cfg_state SELINUX_HIDE_SHELL_SU_TRANS)
@@ -2079,7 +2097,7 @@ jobs:
             ls "$B" | grep -E 'Mosey-(enabler|wonder)\.zip$' | sed 's/$/  root module, install from the manager/' || true
             ls "$B" | grep -E '^Re-Kernel.*\.zip$' | sed 's/$/  root module, install from the manager/' || true
             ls "$B" | grep -E '^FullHouse-.*\.apk$' | sed 's/$/  FullHouse app (the manager) - install before rebooting into the kernel/' || true
-            [ -d "$B/house-chips" ] && echo "house-chips/  Treat Wheel + ReVector payloads, built from the FullHouse fork - install from the FullHouse app (Chips)" || true
+            [ -d "$B/house-chips" ] && echo "house-chips/  Treat Wheel + ReVector payloads, built from the FullHouse fork - install from the FullHouse app (Chips); FullHouse-tools.zip = baseline.sh (before flashing) and fh-check.sh (after boot)" || true
             [ -d "$B/KPM" ] && echo "KPM/  KPatch runtime + vendored .kpm" || true
             [ -d "$B/Hybrid" ] && echo "Hybrid/  metamodule zip(s)" || true
             [ -d "$B/wifi_modules" ] && echo "wifi_modules/  USB Wi-Fi .ko + firmware + load-wifi.sh" || true

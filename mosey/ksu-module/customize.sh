@@ -11,5 +11,6 @@ if [ ! -d /sys/module/cfg80211 ]; then
   ui_print "! cfg80211 isn't loaded right now. It normally comes"
   ui_print "! with the Wi-Fi driver, the phy loads once it is."
 fi
-ui_print "- MAC: $(head -n1 "$MODPATH/mac_addr" 2>/dev/null)"
+. "$MODPATH/wonder-mac.sh"
+ui_print "- MAC: $(wonder_mac "$MODPATH")"
 ui_print "  change it in /data/adb/modules/mosey_wonder/mac_addr"

@@ -110,7 +110,7 @@ on:
       mosey_mac_addr:
         description: "Locally administered MAC for the Mosey wonder phy"
         type: string
-        default: "6a:b0:5d:c7:27:3d"
+        default: ""
       hide_kpm:
         description: "APatch family + 'prepatch' feature only: which hide KPM to embed in slot #2"
         type: choice

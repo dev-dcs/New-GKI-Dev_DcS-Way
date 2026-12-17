@@ -55,10 +55,12 @@ for n in /sys/class/ieee80211/*/name; do
     fi
 done
 
-if [ -s "$MODDIR/mac_addr" ]; then
+set -- "$KO"
+if [ -f "$MODDIR/wonder-mac.sh" ]; then
+    . "$MODDIR/wonder-mac.sh"
+    mac="$(wonder_mac "$MODDIR")" && set -- "$KO" "mac_addr=$mac"
+elif [ -s "$MODDIR/mac_addr" ]; then
     set -- "$KO" "mac_addr=$(head -n1 "$MODDIR/mac_addr")"
-else
-    set -- "$KO"
 fi
 
 if insmod "$@" >> "$LOG" 2>&1; then

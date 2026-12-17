@@ -18,6 +18,13 @@ while read -r sha dest url rest || [ -n "${sha:-}" ]; do
   case "${sha:-}" in ''|'#'*) continue ;; esac
   [ -n "${dest:-}" ] && [ -n "${url:-}" ] || { echo "[blobs] bad manifest line: $sha $dest $url" >&2; rc=1; continue; }
 
+  out="$root/$dest"
+  if [ -s "$out" ] && [ "$(sha256sum "$out" | cut -d' ' -f1)" = "$sha" ]; then
+    placed=$((placed + 1))
+    echo "[blobs] $dest already in place from the repo (sha256 ok)"
+    continue
+  fi
+
   raw=$url
   url=${url//'${MOSEY_SHIM_BASE}'/$base}
   if [ "$raw" != "$url" ] && [ -z "$base" ]; then
@@ -27,7 +34,6 @@ while read -r sha dest url rest || [ -n "${sha:-}" ]; do
     *'${'*) echo "[blobs] $dest: URL still has an unset variable ($url) - set it or edit the manifest" >&2; rc=1; continue ;;
   esac
 
-  out="$root/$dest"
   mkdir -p "$(dirname "$out")"
   tmp="$out.part"
   if ! fetch "$url" "$tmp"; then

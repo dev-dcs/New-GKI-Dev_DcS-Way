@@ -10,10 +10,10 @@ Mosey bridge shim
   Source:  https://github.com/thelok1s/mosey-extended  (GPLv2 lineage of this
            enabler; replace with feelliao's own repo/release if you obtained the
            shim elsewhere). The corresponding source is available there.
-  These APKs are not stored in this repository. They are fetched at build time
-  (tools/fetch-blobs.sh + mosey/enabler/blobs.manifest) and this notice, together
-  with the GPLv2 terms at the source above, accompanies every binary copy of the
-  module - which is what GPLv2 asks for when you ship the compiled form.
+  These APKs are stored in this repository at the paths above (sha256 pinned in
+  blobs.manifest) and copied into every build. This notice, together with the
+  GPLv2 terms at the source above, accompanies every binary copy of the module -
+  which is what GPLv2 asks for when you ship the compiled form.
 
 Not included here
   MoseyApp.apk (com.google.android.mosey) is Google's proprietary application.

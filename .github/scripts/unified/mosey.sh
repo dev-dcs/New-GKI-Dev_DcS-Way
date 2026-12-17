@@ -94,7 +94,8 @@ else
 fi
 
 cp "$ko" "$PKG/wonder_mosey_wild.ko"
-echo "$MOSEY_MAC" > "$PKG/mac_addr"
+cp "$GITHUB_WORKSPACE/mosey/wonder-mac.sh" "$PKG/wonder-mac.sh"
+if [ -n "${MOSEY_MAC:-}" ]; then echo "$MOSEY_MAC" > "$PKG/mac_addr"; else : > "$PKG/mac_addr"; fi
 for s in post-fs-data.sh wonder-load.sh service.sh post-mount.sh boot-completed.sh customize.sh \
          uninstall.sh action.sh mosey-control.sh META-INF/com/google/android/update-binary; do
   [ -f "$PKG/$s" ] && chmod 0755 "$PKG/$s"

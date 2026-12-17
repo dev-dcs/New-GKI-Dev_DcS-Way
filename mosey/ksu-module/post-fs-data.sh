@@ -15,8 +15,9 @@ LOG="$MODDIR/wonder.log"
     exit 0
   fi
   KO="$MODDIR/wonder_mosey_wild.ko"
-  if [ -s "$MODDIR/mac_addr" ]; then
-    set -- "$KO" "mac_addr=$(head -n1 "$MODDIR/mac_addr")"
+  . "$MODDIR/wonder-mac.sh"
+  if mac="$(wonder_mac "$MODDIR")"; then
+    set -- "$KO" "mac_addr=$mac"
   else
     set -- "$KO"
   fi
