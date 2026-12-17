@@ -463,7 +463,7 @@ jobs:
           fi
           git "${AUTH[@]}" clone "https://github.com/${REPO}.git" core || { echo "::error::could not clone $REPO (private? add the FULLHOUSE_TOKEN secret)"; exit 1; }
           if [ -n "$REF" ]; then git -C core checkout -q "$REF" || { echo "::error::ref '$REF' not found in $REPO"; exit 1; }; fi
-          [ -x core/fullhouse/native/build-all.sh ] || { echo "::error::core has no fullhouse/ app project"; exit 1; }
+          [ -f core/fullhouse/native/build-all.sh ] || { echo "::error::core has no fullhouse/ app project"; exit 1; }
           echo "[+] core @ $(git -C core rev-parse --short HEAD)"
 
       - name: Java 17
@@ -486,7 +486,7 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           [ -d "$ANDROID_NDK_HOME" ] || { echo "::error::no NDK on the runner"; exit 1; }
-          core/fullhouse/native/build-all.sh
+          bash core/fullhouse/native/build-all.sh
           grep -qF "${FH_ROOT}/modules" < <(strings core/fullhouse/app/src/main/jniLibs/arm64-v8a/libksud.so) \
             || { echo "::error::ksud does not carry FH_ROOT ${FH_ROOT}"; exit 1; }
           echo "[+] ksud built for ${FH_ROOT}"
@@ -513,7 +513,7 @@ jobs:
           export FH_VERSION_CODE="$((1000 + ${{ github.run_number }}))"
           export FH_VERSION_NAME="0.2.${{ github.run_number }}"
           cd core/fullhouse
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          bash ./gradlew assembleRelease --no-daemon --stacktrace
           APK=app/build/outputs/apk/release/app-release.apk
           BT="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           WANT="$(sed -n 's/^KSU_EXPECTED_HASH := //p' ../kernel/Kbuild)"
@@ -548,7 +548,7 @@ jobs:
         run: |
           sudo apt-get install -y -qq ninja-build >/dev/null
           rm -rf "$ANDROID_HOME/cmake"
-          core/payloads/revector/build.sh "$RUNNER_TEMP/revector" "$GITHUB_WORKSPACE/revector_out"
+          bash core/payloads/revector/build.sh "$RUNNER_TEMP/revector" "$GITHUB_WORKSPACE/revector_out"
           cp revector_out/ReVector-v*-Release.zip payload_out/
 
       - name: ReVector build note
