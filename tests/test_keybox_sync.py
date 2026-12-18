@@ -49,6 +49,19 @@ exit 1
         wget = self.bin / "wget"
         wget.write_text("#!/bin/sh\nexit 1\n")
         wget.chmod(0o755)
+        busybox = self.bin / "busybox"
+        busybox.write_text("""#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-O" ]; then out="$2"; shift 2; else shift; fi
+done
+case "$out" in
+  */.incoming.xml|*/.incoming.xml.part.*) cat "$TEST_KEYBOX_SOURCE" > "$out"; exit 0 ;;
+  */.status.json|*/.status.json.part.*) exit "${TEST_STATUS_RC:-1}" ;;
+esac
+exit 1
+""")
+        busybox.chmod(0o755)
         self.source = self.base / "source.xml"
         self.source.write_text(KEYBOX)
 
