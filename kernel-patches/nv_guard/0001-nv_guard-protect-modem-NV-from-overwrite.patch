@@ -15,7 +15,7 @@ Signed-off-by: @Dev_DcS
 
 --- /dev/null
 +++ b/security/nv_guard/nv_guard.c
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * nv_guard - keep the modem's irreplaceable NV blob from being clobbered.
@@ -49,6 +49,7 @@ Signed-off-by: @Dev_DcS
 +#include <linux/sched.h>
 +#include <linux/spinlock.h>
 +#include <linux/string.h>
++#include <linux/sysfs.h>
 +#include <linux/version.h>
 +
 +struct mnt_idmap;

@@ -31,6 +31,7 @@
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/version.h>
 
 struct mnt_idmap;
