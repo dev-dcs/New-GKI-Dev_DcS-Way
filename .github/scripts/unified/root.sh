@@ -89,27 +89,28 @@ if [ -f "$DRIVERS_DIR/Kconfig" ] && ! grep -q 'source "drivers/kernelsu/Kconfig"
   sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVERS_DIR/Kconfig"
 fi
 
-if [ "$VARIANT" = "FinaSU" ] && [ -f "$ROOT_DIR/kernel/Kbuild" ]; then
-  FINA_SZ="0x02cc"
-  FINA_HASH="2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
-  FMGR="$(ls "$GITHUB_WORKSPACE"/managers/*.apk 2>/dev/null | head -1 || true)"
+if [ "$VARIANT" = "FinaSU" ]; then
+  [ -f "$ROOT_DIR/kernel/Kbuild" ] || { echo "::error::FinaSU: kernel/Kbuild is missing"; exit 1; }
+  FMGR="$(find "$GITHUB_WORKSPACE/managers" -maxdepth 1 -type f -name '*.apk' -print 2>/dev/null | sort | head -n1 || true)"
   if [ -z "$FMGR" ]; then
     mkdir -p "$RUNNER_TEMP/fmgr"
     gh release download --repo LyraVoid/FinaSU --pattern '*.apk' --dir "$RUNNER_TEMP/fmgr" 2>/dev/null || true
-    FMGR="$(ls "$RUNNER_TEMP"/fmgr/*.apk 2>/dev/null | head -1 || true)"
+    FMGR="$(find "$RUNNER_TEMP/fmgr" -maxdepth 1 -type f -name '*.apk' -print 2>/dev/null | sort | head -n1 || true)"
   fi
-  if [ -n "$FMGR" ] && [ -f "$GITHUB_WORKSPACE/scripts/apk_sig.py" ]; then
-    SIG="$(python3 "$GITHUB_WORKSPACE/scripts/apk_sig.py" "$FMGR" 2>/dev/null || true)"
-    if printf '%s' "$SIG" | grep -qE '^0x[0-9a-f]+ [0-9a-f]{64}$'; then
-      FINA_SZ="${SIG%% *}"; FINA_HASH="${SIG##* }"
-      echo "[+] FinaSU manager sig computed from $(basename "$FMGR"): $FINA_SZ"
-    else
-      echo "::warning::FinaSU: live sig compute failed; using known v1.4.x fallback"
-    fi
+  [ -n "$FMGR" ] || { echo "::error::FinaSU: no manager APK is available; refusing to bake a stale signer identity"; exit 1; }
+  SIG="$(python3 "$GITHUB_WORKSPACE/scripts/apk_sig.py" "$FMGR" 2>/dev/null || true)"
+  if ! printf '%s' "$SIG" | grep -qE '^0x[0-9a-f]+ [0-9a-f]{64}$'; then
+    echo "::error::FinaSU: could not read the v2/v3 signer certificate from $(basename "$FMGR")"
+    exit 1
   fi
+  FINA_SZ="${SIG%% *}"
+  FINA_HASH="${SIG##* }"
   sed -i "s/^KSU_EXPECTED_SIZE := .*/KSU_EXPECTED_SIZE := $FINA_SZ/" "$ROOT_DIR/kernel/Kbuild"
   sed -i "s/^KSU_EXPECTED_HASH := .*/KSU_EXPECTED_HASH := $FINA_HASH/" "$ROOT_DIR/kernel/Kbuild"
-  grep -q "$FINA_HASH" "$ROOT_DIR/kernel/Kbuild" \
-    && echo "[+] FinaSU: trusted manager baked ($FINA_SZ)" \
-    || echo "::warning::FinaSU: could not bake manager signature (Kbuild format changed)"
+  grep -qE "^KSU_EXPECTED_SIZE := ${FINA_SZ}\$" "$ROOT_DIR/kernel/Kbuild" && \
+    grep -qE "^KSU_EXPECTED_HASH := ${FINA_HASH}\$" "$ROOT_DIR/kernel/Kbuild" || {
+      echo "::error::FinaSU: Kbuild did not accept both manager signer values"
+      exit 1
+    }
+  echo "[+] FinaSU: trusted manager baked from $(basename "$FMGR") ($FINA_SZ)"
 fi

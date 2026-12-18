@@ -52,13 +52,16 @@ if profile == "xiaomi":
             features.remove(pixel_only)
             print(f"::notice::{pixel_only} is Pixel-only and was left out for the xiaomi profile")
 
-def features_for(root):
+def features_for(root, family):
     mine = list(features)
     if root == "NoRoot" and "susfs" in mine:
         mine.remove("susfs")
         print("::notice::NoRoot has no driver to run susfs, so susfs was left out of that build")
     if root not in APATCH_FAMILY and "prepatch" in mine:
         mine.remove("prepatch")
+    if family == "android14-6.1" and "hide_shell_su" in mine:
+        mine.remove("hide_shell_su")
+        print("::notice::android14-6.1 uses per-state SELinux; hide_shell_su is unsupported and was left out")
     return "," + ",".join(mine) + ","
 
 def refuse(msg):
@@ -84,6 +87,10 @@ all_families = [
 ]
 
 selected = all_families if req_family == "all" else [f for f in all_families if f["kernel_version"] == req_family]
+if not selected:
+    known = ", ".join(f["kernel_version"] for f in all_families)
+    print(f"::error::kernel_build_version '{req_family}' is not one of: all, {known}")
+    sys.exit(1)
 
 if req_kmi != "auto" and not req_kmi.isdigit():
     print(f"::error::kmi_generation is '{req_kmi}': use 'auto' or the number from `uname -r` (…-android16-6-… is 6)")
@@ -146,7 +153,7 @@ def pick_branch(fam, kmi, asked):
         seen_one = False
         for b in dated:
             i = branch_info(b)
-            if not i or not i["kmi"]:
+            if not i or i["kmi"] is None:
                 if seen_one:
                     return
                 continue
@@ -214,7 +221,7 @@ def list_sources(fam):
     on_gen, seen_gen = [], False
     for b in dated:
         i = branch_info(b)
-        if not i or not i["kmi"]:
+        if not i or i["kmi"] is None:
             if seen_gen:
                 break
             continue
@@ -257,7 +264,7 @@ for fam in selected:
             for r in roots:
                 e = dict(entry)
                 e["root_variant"] = r
-                e["features"] = features_for(r)
+                e["features"] = features_for(r, fam["kernel_version"])
                 include.append(e)
             built.append(src["version"] or "tip")
         print(f"[i] {fam['kernel_version']}: building all {len(srcs)} sublevel(s) on KMI {gen}: {', '.join(built)}")
@@ -289,8 +296,12 @@ for fam in selected:
     for r in roots:
         e = dict(entry)
         e["root_variant"] = r
-        e["features"] = features_for(r)
+        e["features"] = features_for(r, fam["kernel_version"])
         include.append(e)
+
+if not include:
+    print("::error::nothing to build: the selection produced an empty matrix")
+    sys.exit(1)
 
 if len(include) > 256:
     print(f"::error::this selection makes {len(include)} jobs and GitHub caps a matrix at 256. Narrow it: one family, 'LTS' or a single sublevel, or fewer root variants.")

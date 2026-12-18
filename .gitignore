@@ -6,4 +6,6 @@ out/
 dist/
 kernel_workspace/
 *.log
+__pycache__/
+*.pyc
 .DS_Store

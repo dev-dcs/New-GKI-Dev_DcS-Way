@@ -87,7 +87,7 @@ void ksu_mask_shell_su(u32 ssid, u32 tsid, u16 tclass,
 		avd->allowed &= ~PROCESS__TRANSITION;
 		if (audit_too)
 			avd->auditdeny &= ~PROCESS__TRANSITION;
-		pr_info_ratelimited("hideshellsu: MASKED %s -> %s for uid=%u (ssid=%u tsid=%u)\n",
+		pr_debug_ratelimited("hideshellsu: MASKED %s -> %s for uid=%u (ssid=%u tsid=%u)\n",
 				    sctx, tctx,
 				    from_kuid(&init_user_ns, current_uid()),
 				    ssid, tsid);
@@ -141,8 +141,7 @@ bool ksu_hide_sepol_context(const char *scontext)
 
 	for (p = hss_hidden_types; *p; p++) {
 		if (strstr(scontext, *p)) {
-			pr_info_ratelimited("hideshellsu: hid context '%s' from uid=%u\n",
-				scontext,
+			pr_debug_ratelimited("hideshellsu: hid context from uid=%u\n",
 				from_kuid(&init_user_ns, current_uid()));
 			return true;
 		}

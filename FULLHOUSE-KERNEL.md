@@ -39,11 +39,20 @@
 - 6.6.118 / .127 / .139 / .102 were cancelled at the same second (manual cancel)
 - Mosey shim missing: `MOSEY_SHIM_BASE` repo variable not set. Fixed: both shim APKs are now in `mosey/enabler/` (checksums match `blobs.manifest`), every Mosey workflow packs them without the variable
 
+## Audit merge (2026-12-18)
+
+Gemini's and Kimi's audits of the repo, checked one by one and merged (`tests/` + `test-source.yml` run the regression tests on every push):
+
+- Taken: `fetch-blobs.sh` path/hash/scheme checks; `wonder-mac.sh` local variables and atomic write; Baseband-guard fallback is a pinned clone that stops the build if it cannot be wired (was `curl | bash || true`); FinaSU signer read from the manager APK or the build stops; Mosey release, symvers and vermagic checks are errors; SuperKey only from the `APATCH_SUPERKEY` secret; release gathering keeps raw zips/APKs whole and refuses escaping or symlinked archive entries; `apk_sig.py` bounded parsing; `nv_guard` name list under a lock and name snapshots; stale watchdog PID no longer killed blindly; Hybrid `disable_umount` written at the TOML root; Keybox Autopilot fails closed and reports sync failures; WebUI keyboard and screen-reader fixes
+- Corrected: Gemini's operation-lock release recursed forever and its boot cleanup could no longer clear a crashed lock (now one stale-lock check, tested); Gemini's Keybox `fetch` downloaded to the wrong folder under mksh/dash (`local` expands before assigning); the module installer uses `abort`, not `exit`
+- Not taken: dropping `KBUILD_MODPOST_WARN=1` for Mosey (wonder0 needs cfg80211 symbols that are not in vmlinux.symvers; the 6.6 logs show 8); Kimi's artifact `name:` for `archive: false` uploads (GitHub ignores it, the file name is the artifact name); Gemini's `tx_dropped` change (no `DEV_STATS_INC` or `dev->tx_dropped` on 6.1); Gemini's `lib.sh` build refactor; deleting `Kernel-Hardening-AddOn_DevDcS/`; stripping comments from the kernel sources; removing the Wi-Fi safety net in the Mosey `service.sh`
+
 ## Not checked
 
 - 6.1 never built yet (first run was 6.6 only)
 - SUSFS 2.4 patches against the WildKernels feature patches (the apply step dry-runs and stops with a clear error)
 - ReVector's Gradle build on the runner
 - Hybrid Mount built-in against the KMI check on 6.1
+- Kernel C changes from the audit merge (`nv_guard.c`, `wonder_mosey_wild.c`, `devdcs_bootstate.c`, `hide_shell_su.c`) are only compiled by the workflow
 
 @Dev_DcS

@@ -1,22 +1,48 @@
 // Keybox Autopilot WebUI. Talks to scripts/webui.sh through the KSU bridge.
-// @Dev_DcS
 const BIN = '/data/adb/modules/keybox_autopilot/scripts/webui.sh';
+let toastTimer = null;
 
-// KernelSU / FinaSU WebUI exec bridge -> Promise<string stdout>
-function exec(cmd) {
+function shQuote(val) {
+  return `'${String(val).replace(/'/g, "'\\''")}'`;
+}
+
+function exec(cmd, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     if (typeof ksu === 'undefined' || !ksu.exec) {
       reject(new Error('no-bridge'));
       return;
     }
-    const cb = 'kbcb_' + Math.random().toString(36).slice(2);
-    window[cb] = (errno, stdout) => { delete window[cb]; resolve(stdout || ''); };
-    try { ksu.exec(cmd, '{}', cb); } catch (e) { delete window[cb]; reject(e); }
+    const cb = 'kbcb_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+    const timer = setTimeout(() => {
+      if (window[cb]) {
+        delete window[cb];
+        reject(new Error('command timed out'));
+      }
+    }, timeoutMs);
+    window[cb] = (errno, stdout, stderr) => {
+      clearTimeout(timer);
+      delete window[cb];
+      if (errno && Number(errno) !== 0) {
+        reject(new Error((stderr || stdout || `exit ${errno}`).trim()));
+        return;
+      }
+      resolve(stdout || '');
+    };
+    try {
+      ksu.exec(cmd, '{}', cb);
+    } catch (e) {
+      clearTimeout(timer);
+      delete window[cb];
+      reject(e);
+    }
   });
 }
 
 const call = (action, ...args) =>
-  exec([`sh`, BIN, action, ...args.map(a => `'${String(a).replace(/'/g, "'\\''")}'`)].join(' '));
+  exec(
+    ['sh', shQuote(BIN), shQuote(action), ...args.map(shQuote)].join(' '),
+    action === 'sync' ? 60000 : 30000
+  );
 
 async function run(action, ...args) {
   const out = (await call(action, ...args)).trim();
@@ -30,8 +56,25 @@ function fail(e) {
 
 function toast(msg) {
   const t = document.getElementById('toast');
-  t.textContent = msg; t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2200);
+  t.textContent = msg;
+  t.classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    t.classList.remove('show');
+    toastTimer = null;
+  }, 2200);
+}
+
+async function withBusy(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await fn();
+  } finally {
+    btn.disabled = false;
+    btn.removeAttribute('aria-busy');
+  }
 }
 
 function renderTargets(csv) {
@@ -43,9 +86,21 @@ function renderTargets(csv) {
     label.textContent = pkg;
     li.appendChild(label);
     const del = document.createElement('button');
-    del.textContent = '✕'; del.className = 'del';
-    del.onclick = () => run('deltarget', pkg).then(() => { toast('removed'); refresh(); }).catch(fail);
-    li.appendChild(del); ul.appendChild(li);
+    del.type = 'button';
+    del.textContent = '✕';
+    del.className = 'del';
+    del.setAttribute('aria-label', `Remove ${pkg}`);
+    del.onclick = () => withBusy(del, async () => {
+      try {
+        await run('deltarget', pkg);
+        toast('removed');
+        await refresh();
+      } catch (e) {
+        fail(e);
+      }
+    });
+    li.appendChild(del);
+    ul.appendChild(li);
   });
   if (!ul.children.length) ul.innerHTML = '<li class="empty">no custom apps yet</li>';
 }
@@ -68,33 +123,52 @@ async function refresh() {
   }
 }
 
-document.getElementById('btn-sync').onclick = async () => {
+const btnSync = document.getElementById('btn-sync');
+btnSync.onclick = () => withBusy(btnSync, async () => {
   try {
-    toast('syncing...'); await run('sync'); toast('done'); refresh();
+    toast('syncing...');
+    await run('sync');
+    toast('done');
+    await refresh();
   } catch (e) {
     fail(e);
+    await refresh();
   }
-};
-document.getElementById('btn-save').onclick = async () => {
+});
+
+const btnSave = document.getElementById('btn-save');
+btnSave.onclick = () => withBusy(btnSave, async () => {
   try {
     await run('set', 'SOURCE_URL', document.getElementById('in-source').value.trim());
     await run('set', 'REFRESH_HOURS', document.getElementById('in-refresh').value.trim() || '0');
     await run('set', 'APPLY_RECOMMENDED', document.getElementById('in-recommended').checked ? '1' : '0');
-    toast('saved'); refresh();
+    toast('saved');
+    await refresh();
   } catch (e) {
     fail(e);
   }
-};
-document.getElementById('btn-add').onclick = async () => {
-  const pkg = document.getElementById('in-pkg').value.trim();
+});
+
+const btnAdd = document.getElementById('btn-add');
+const inPkg = document.getElementById('in-pkg');
+const addTarget = () => withBusy(btnAdd, async () => {
+  const pkg = inPkg.value.trim();
   if (!pkg) return;
   try {
     await run('addtarget', pkg);
-    document.getElementById('in-pkg').value = '';
-    toast('added'); refresh();
+    inPkg.value = '';
+    toast('added');
+    await refresh();
   } catch (e) {
     fail(e);
   }
-};
+});
+btnAdd.onclick = addTarget;
+inPkg.addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    addTarget();
+  }
+});
 
 refresh();

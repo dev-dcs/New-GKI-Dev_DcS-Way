@@ -11,7 +11,8 @@ chmod 700 "$STATE_DIR" 2>/dev/null
 
 # ── 清理旧 watchdog 和残留进程 ──
 OLD_WD_PID=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null)
-if [ -n "$OLD_WD_PID" ] && kill -0 "$OLD_WD_PID" 2>/dev/null; then
+if [ -n "$OLD_WD_PID" ] && [ -r "/proc/$OLD_WD_PID/cmdline" ] \
+    && tr '\000' ' ' < "/proc/$OLD_WD_PID/cmdline" 2>/dev/null | grep -q 'mosey-control.sh watchdog'; then
     /system/bin/log -t mosey-enabler "service.sh: stopping old watchdog pid=$OLD_WD_PID"
     kill "$OLD_WD_PID" 2>/dev/null
     sleep 1

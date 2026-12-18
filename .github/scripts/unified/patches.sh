@@ -120,7 +120,7 @@ fi
 U="$PATCH_DIR/common/unicode_bypass_fix_6.1+.patch"
 [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
 LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
-if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
+if grep -q '\.rej$' <<< "$LEFTOVERS"; then
   echo "::warning::tolerated patches left rejects behind:"
   printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
 fi
@@ -146,7 +146,19 @@ if has bbg; then
       exit 1
     fi
   else
-    curl -fLSs --retry 3 https://github.com/vc-teahouse/Baseband-guard/raw/028ff7fd509e2104596da7cc1ef8e6ce2a0c9082/setup.sh | bash || true
+    BBG_PIN="028ff7fd509e2104596da7cc1ef8e6ce2a0c9082"
+    rm -rf Baseband-guard security/baseband-guard
+    git clone https://github.com/vc-teahouse/Baseband-guard.git Baseband-guard
+    git -C Baseband-guard checkout -q "$BBG_PIN"
+    ln -sfn ../Baseband-guard security/baseband-guard
+    grep -q 'baseband-guard/' security/Makefile || \
+      printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
+    grep -q 'security/baseband-guard/Kconfig' security/Kconfig || \
+      sed -i 's#^source "security/keys/Kconfig"#&\nsource "security/baseband-guard/Kconfig"#' security/Kconfig
+    if [ ! -f security/baseband-guard/baseband_guard.c ] || ! grep -q 'security/baseband-guard/Kconfig' security/Kconfig; then
+      echo "::error::Baseband-guard could not be wired from pinned clone $BBG_PIN"
+      exit 1
+    fi
   fi
   if [ -d security/baseband-guard ]; then
     sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
@@ -363,7 +375,7 @@ if has mismatch && [ -f kernel/module/version.c ]; then
 fi
 
 LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
-if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
+if grep -q '\.rej$' <<< "$LEFTOVERS"; then
   echo "::warning::tolerated patches left rejects behind:"
   printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
 fi

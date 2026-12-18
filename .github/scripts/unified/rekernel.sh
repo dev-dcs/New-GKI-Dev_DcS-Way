@@ -19,7 +19,8 @@ cfg=""; for c in bazel-bin/common/${KTARGET:-kernel_aarch64}_config/out_dir/.con
 img=""; for i in out/dist/Image bazel-bin/common/${KTARGET:-kernel_aarch64}/Image; do [ -f "$i" ] && img="$i" && break; done
 [ -n "$img" ] || img="$(find . -maxdepth 5 -type f -name Image 2>/dev/null | head -n1 || true)"
 if [ -z "$cfg" ] || [ -z "$img" ]; then echo "::warning::Re-Kernel: no .config/Image, skipping (kernel zip unaffected)"; exit 0; fi
-krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"; [ -n "$krel" ] || krel="${RESOLVED_KVER}"
+krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"
+[ -n "$krel" ] || { echo "::warning::Re-Kernel: could not read the kernel release; skipping"; exit 0; }
 clang_ver="$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants 2>/dev/null | head -n1 || true)"
 clang_bin="$(sed -n 's/^CLANG_PREBUILT_BIN=//p' common/build.config.common 2>/dev/null | head -n1 || true)"
 clang_bin="${clang_bin//\$\{CLANG_VERSION\}/$clang_ver}"
@@ -37,12 +38,21 @@ mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 L
 echo "$krel" > "$OBJ/include/config/kernel.release"
 printf '#define UTS_RELEASE "%s"\n' "$krel" > "$OBJ/include/generated/utsrelease.h"
 sv="$(find "bazel-bin/common/${KTARGET:-kernel_aarch64}" out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
-[ -n "$sv" ] && cp "$sv" "$OBJ/Module.symvers" || echo "::warning::Re-Kernel: no symvers, core symbols unversioned"
-if ! "${mk[@]}" M="$REK" KBUILD_MODPOST_WARN=1 modules; then echo "::warning::Re-Kernel: module build failed (vendor-hook mismatch on this KMI?); skipping, kernel zip unaffected"; exit 0; fi
+if [ -n "$sv" ]; then
+  cp "$sv" "$OBJ/Module.symvers"
+elif grep -q '^CONFIG_MODVERSIONS=y' "$OBJ/.config"; then
+  echo "::warning::Re-Kernel: CONFIG_MODVERSIONS requires a missing Module.symvers; skipping"
+  exit 0
+fi
+if ! "${mk[@]}" M="$REK" modules; then echo "::warning::Re-Kernel: module build failed (vendor-hook mismatch on this KMI?); skipping, kernel zip unaffected"; exit 0; fi
 ko="$(find "$REK" -name 'rekernel*.ko' -type f | head -n1 || true)"
 [ -n "$ko" ] || { echo "::warning::Re-Kernel: no .ko produced, skipping"; exit 0; }
 llvm-strip --strip-debug "$ko" 2>/dev/null || true
-echo "[+] built $(basename "$ko")  vermagic: $(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
+rek_vermagic="$(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
+case "$rek_vermagic" in
+  "$krel "*) echo "[+] built $(basename "$ko")  vermagic: $rek_vermagic" ;;
+  *) echo "::warning::Re-Kernel: vermagic '$rek_vermagic' does not match $krel; skipping"; exit 0 ;;
+esac
 PKG="$GITHUB_WORKSPACE/rekernel_pkg"; rm -rf "$PKG"; mkdir -p "$PKG"
 cp -a "$LOADER/." "$PKG/"
 cp "$ko" "$PKG/rekernel-${krel}.ko"

@@ -5,6 +5,7 @@ import re
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 SLOTS = 6
@@ -33,7 +34,7 @@ def files_under(pattern):
     for match in matches:
         entry = Path(match)
         if entry.is_dir():
-            yield from (item for item in sorted(entry.rglob("*")) if item.is_file())
+            yield from (item for item in sorted(entry.rglob("*")) if item.is_file() and not item.is_symlink())
         elif entry.is_file():
             yield entry
 
@@ -59,14 +60,19 @@ def short_label(base):
 
 
 def safe(label):
-    return re.sub(r'[\\/:*?"<>|\s]+', "_", label)
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", label).strip(".")
+    if not cleaned:
+        return "artifact"
+    return cleaned
 
 
 def labels_for(found):
-    labels = [safe(short_label(path.name)) for path in found]
-    for index, path in enumerate(found):
-        if labels.count(labels[index]) > 1:
-            labels[index] = safe(f"{name}-{path.name}")
+    initial = [safe(short_label(path.name)) for path in found]
+    counts = Counter(initial)
+    labels = [
+        safe(f"{name}-{path.name}") if counts[label] > 1 else label
+        for path, label in zip(found, initial)
+    ]
     seen = {}
     for index, label in enumerate(labels):
         seen[label] = seen.get(label, 0) + 1
@@ -77,38 +83,50 @@ def labels_for(found):
 
 
 def set_output(key, value):
-    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        out.write(f"{key}={value}\n")
+    text = str(value)
+    if "\n" in text or "\r" in text:
+        raise ValueError(f"refusing multiline value for GITHUB_OUTPUT key '{key}'")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"{key}={text}\n")
 
 
-found = []
-for pattern in patterns:
-    if pattern.startswith("!"):
-        continue
-    for path in files_under(pattern):
-        if path not in found and not hidden(path):
-            found.append(path)
+def main():
+    found = []
+    seen_paths = set()
+    for pattern in patterns:
+        if pattern.startswith("!"):
+            continue
+        for path in files_under(pattern):
+            resolved = path.resolve()
+            if resolved not in seen_paths and not hidden(path):
+                seen_paths.add(resolved)
+                found.append(path)
 
-if not found:
-    message = f"No files were found for artifact '{name}' with: {' '.join(patterns) or '(no path given)'}"
-    if when_empty == "error":
-        print(f"::error::{message}")
-        sys.exit(1)
-    if when_empty != "ignore":
-        print(f"::warning::{message}")
-    sys.exit(0)
+    if not found:
+        message = f"No files were found for artifact '{name}' with: {' '.join(patterns) or '(no path given)'}"
+        if when_empty == "error":
+            print(f"::error::{message}")
+            sys.exit(1)
+        if when_empty != "ignore":
+            print(f"::warning::{message}")
+        sys.exit(0)
 
-if len(found) > SLOTS or any(pattern.startswith("!") for pattern in patterns):
-    print(f"[upload-flat] {name}: {len(found)} files, keeping them together as one zipped artifact")
-    set_output("bundle", "true")
-    sys.exit(0)
+    if len(found) > SLOTS or any(pattern.startswith("!") for pattern in patterns):
+        print(f"[upload-flat] {name}: {len(found)} files, keeping them together as one zipped artifact")
+        set_output("bundle", "true")
+        sys.exit(0)
 
-staging = Path(tempfile.mkdtemp(prefix="upload-flat-", dir=os.environ.get("RUNNER_TEMP")))
-for slot, (path, label) in enumerate(zip(found, labels_for(found)), start=1):
-    staged = staging / label
-    try:
-        os.link(path, staged)
-    except OSError:
-        shutil.copy2(path, staged)
-    print(f"[upload-flat] {label} <- {path}")
-    set_output(f"file{slot}", staged)
+    staging = Path(tempfile.mkdtemp(prefix="upload-flat-", dir=os.environ.get("RUNNER_TEMP"))).resolve()
+    for slot, (path, label) in enumerate(zip(found, labels_for(found)), start=1):
+        staged = (staging / label).resolve()
+        staged.relative_to(staging)
+        try:
+            os.link(path, staged)
+        except OSError:
+            shutil.copy2(path, staged)
+        print(f"[upload-flat] {label} <- {path}")
+        set_output(f"file{slot}", staged)
+
+
+if __name__ == "__main__":
+    main()

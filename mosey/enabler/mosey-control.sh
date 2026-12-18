@@ -102,11 +102,16 @@ check_backend_fast() {
 # 强制 UNIX 后端绕过 AServiceManager_getService 的 ~5 秒轮询
 check_backend_probe() {
     local RC
-    MOSEY_BACKEND=unix \
-        /system/bin/toybox timeout -k 1 3 \
-        /odm/bin/mosey_bridge --backend-probe \
-        >/dev/null 2>&1
-    RC=$?
+    if [ -x /system/bin/toybox ]; then
+        MOSEY_BACKEND=unix \
+            /system/bin/toybox timeout -k 1 3 \
+            /odm/bin/mosey_bridge --backend-probe \
+            >/dev/null 2>&1
+        RC=$?
+    else
+        check_backend_probe_fallback
+        RC=$?
+    fi
     case "$RC" in
         0) return 0 ;;
         124|137) log_msg "[w] UNIX backend probe timed out rc=$RC" ;;
@@ -695,18 +700,37 @@ start_shim() {
     return 1
 }
 
+release_operation_lock() {
+    rm -f "$OPERATION_LOCK/pid" 2>/dev/null
+    rmdir "$OPERATION_LOCK" 2>/dev/null
+}
+
+clear_stale_operation_lock() {
+    local OWNER
+    [ -d "$OPERATION_LOCK" ] || return 0
+    OWNER=$(cat "$OPERATION_LOCK/pid" 2>/dev/null)
+    if [ -n "$OWNER" ] && [ -r "/proc/$OWNER/cmdline" ] \
+        && tr '\000' ' ' < "/proc/$OWNER/cmdline" 2>/dev/null | grep -q 'mosey-control.sh'; then
+        return 1
+    fi
+    log_msg "[*] Clearing stale operation lock (owner ${OWNER:-unknown} is gone)"
+    release_operation_lock
+}
+
 with_operation_lock() {
     local COMMAND="$1"
     shift
     local TRY RC
     for TRY in $(seq 1 60); do
+        [ "$TRY" -eq 5 ] && clear_stale_operation_lock
         if mkdir "$OPERATION_LOCK" 2>/dev/null; then
             (
-                trap 'rmdir "$OPERATION_LOCK" 2>/dev/null' EXIT HUP INT TERM
+                printf '%s\n' "$$" > "$OPERATION_LOCK/pid" 2>/dev/null || true
+                trap 'release_operation_lock' EXIT HUP INT TERM
                 "$COMMAND" "$@"
             )
             RC=$?
-            rmdir "$OPERATION_LOCK" 2>/dev/null
+            release_operation_lock
             return "$RC"
         fi
         sleep 1
@@ -724,12 +748,47 @@ try_with_operation_lock() {
         return 75
     fi
     (
-        trap 'rmdir "$OPERATION_LOCK" 2>/dev/null' EXIT HUP INT TERM
+        printf '%s\n' "$$" > "$OPERATION_LOCK/pid" 2>/dev/null || true
+        trap 'release_operation_lock' EXIT HUP INT TERM
         "$COMMAND" "$@"
     )
     RC=$?
-    rmdir "$OPERATION_LOCK" 2>/dev/null
+    release_operation_lock
     return "$RC"
+}
+
+watchdog_recover_backend() {
+    local PID
+    [ -f "$STATE_DIR/enabled" ] || return 0
+    PID=$(bridge_pid); [ -n "$PID" ] && kill "$PID" >/dev/null 2>&1
+    PID=$(server_pid); [ -n "$PID" ] && kill "$PID" >/dev/null 2>&1
+    sleep 1
+    rm -f /data/local/tmp/mosey-p2b.sock
+    if start_native_stack; then
+        if check_shim; then
+            log_msg "[*] Restarting shim after native control recovery"
+            am force-stop "$SHIM_PKG" >/dev/null 2>&1
+            start_shim || true
+        fi
+        return 0
+    fi
+    return 1
+}
+
+watchdog_recover_bridge() {
+    local PID
+    [ -f "$STATE_DIR/enabled" ] || return 0
+    PID=$(bridge_pid)
+    [ -n "$PID" ] && kill "$PID" >/dev/null 2>&1
+    if start_mosey_bridge && check_bridge; then
+        if check_shim; then
+            log_msg "[*] Restarting shim after native control recovery"
+            am force-stop "$SHIM_PKG" >/dev/null 2>&1
+            start_shim || true
+        fi
+        return 0
+    fi
+    return 1
 }
 
 run_watchdog() {
@@ -761,33 +820,23 @@ run_watchdog() {
             DELAY=$(backoff_for "$BRIDGE_FAILURES")
             log_msg "[!] Backend probe failure $BRIDGE_FAILURES; retrying after ${DELAY}s"
             sleep "$DELAY"
-            PID=$(bridge_pid); [ -n "$PID" ] && kill "$PID" >/dev/null 2>&1
-            PID=$(server_pid); [ -n "$PID" ] && kill "$PID" >/dev/null 2>&1
-            sleep 1
-            rm -f /data/local/tmp/mosey-p2b.sock
-            if start_native_stack; then
-                BRIDGE_FAILURES=0
-                if check_shim; then
-                    log_msg "[*] Restarting shim after native control recovery"
-                    am force-stop "$SHIM_PKG" >/dev/null 2>&1
-                    try_with_operation_lock start_shim || true
-                fi
-            fi
+            try_with_operation_lock watchdog_recover_backend
+            RC=$?
+            case "$RC" in
+                0) BRIDGE_FAILURES=0 ;;
+                75) log_msg "[*] Backend recovery skipped: operation in progress" ;;
+            esac
         elif ! check_bridge; then
             BRIDGE_FAILURES=$((BRIDGE_FAILURES + 1))
             DELAY=$(backoff_for "$BRIDGE_FAILURES")
             log_msg "[!] Bridge probe failure $BRIDGE_FAILURES; retrying bridge after ${DELAY}s"
             sleep "$DELAY"
-            PID=$(bridge_pid)
-            [ -n "$PID" ] && kill "$PID" >/dev/null 2>&1
-            if start_mosey_bridge && check_bridge; then
-                BRIDGE_FAILURES=0
-                if check_shim; then
-                    log_msg "[*] Restarting shim after native control recovery"
-                    am force-stop "$SHIM_PKG" >/dev/null 2>&1
-                    try_with_operation_lock start_shim || true
-                fi
-            fi
+            try_with_operation_lock watchdog_recover_bridge
+            RC=$?
+            case "$RC" in
+                0) BRIDGE_FAILURES=0 ;;
+                75) log_msg "[*] Bridge recovery skipped: operation in progress" ;;
+            esac
         else
             BRIDGE_FAILURES=0
             ensure_mosey_ipv6_rules || true
@@ -841,7 +890,7 @@ prepare_state() {
         rm -f "$FILE"
     done
     [ -d "$WATCHDOG_LOCK" ] && [ ! -f "$WATCHDOG_PID_FILE" ] && rmdir "$WATCHDOG_LOCK" 2>/dev/null
-    rmdir "$OPERATION_LOCK" 2>/dev/null
+    clear_stale_operation_lock
     if ! server_pid >/dev/null 2>&1; then
         rm -f /data/local/tmp/mosey-p2b.sock
     fi
@@ -867,7 +916,17 @@ webui_status() {
     check_shim && SHIM=true
     dumpsys wifi 2>/dev/null | grep -q 'Wi-Fi is connected' && WIFI=true
     [ -d /sys/class/net/mosey0 ] && MOSEY0=true
-    lsmod 2>/dev/null | grep -q '^wonder ' && WONDER=true
+    if grep -q '^wonder_mosey_wild ' /proc/modules 2>/dev/null; then
+        WONDER=true
+    else
+        for _phy in /sys/class/ieee80211/*/name; do
+            [ -f "$_phy" ] || continue
+            if [ "$(cat "$_phy" 2>/dev/null)" = "wonder" ]; then
+                WONDER=true
+                break
+            fi
+        done
+    fi
 
     printf '{"enabled":%s,"native_running":%s,"bridge_running":%s,"shim_running":%s,"wifi_connected":%s,"mosey0_exists":%s,"wonder_loaded":%s,"country_code":"%s","country_mode":"%s"}\n' \
         "$ENABLED" "$NATIVE" "$BRIDGE" "$SHIM" "$WIFI" "$MOSEY0" "$WONDER" \
@@ -930,7 +989,14 @@ webui_enable_locked() {
 
     # 最终健康检查通过后提交 enabled 状态。
     if ! check_bridge || ! check_shim || [ ! -d /sys/class/net/mosey0 ]; then
-        log_msg "[x] Mosey startup completed but final health check failed"
+        log_msg "[x] Mosey startup completed but final health check failed; rolling back"
+        if [ ! -f "$STATE_DIR/enabled" ]; then
+            am force-stop "$SHIM_PKG" >/dev/null 2>&1 || true
+            stop_native_stack
+            clear_mosey_ipv6_rules
+            [ "$WIFI_WAS_ON" = true ] && svc wifi enable 2>/dev/null || true
+            rm -f "$STATE_DIR/wifi_was_on"
+        fi
         return 1
     fi
 
@@ -950,6 +1016,9 @@ webui_enable() {
 }
 
 webui_disable_locked() {
+    local RESTORE_WIFI=false
+    [ -f "$STATE_DIR/wifi_was_on" ] && RESTORE_WIFI=true
+
     # 首先提交“期望关闭”状态。
     rm -f "$STATE_DIR/enabled"
 
@@ -959,18 +1028,22 @@ webui_disable_locked() {
     stop_native_stack
     clear_mosey_ipv6_rules
 
-    log_msg "[*] Re-enabling Wi-Fi"
-    svc wifi enable 2>/dev/null \
-        || cmd wifi set-wifi-enabled enabled 2>/dev/null \
-        || true
+    if [ "$RESTORE_WIFI" = true ]; then
+        log_msg "[*] Restoring Wi-Fi"
+        svc wifi enable 2>/dev/null \
+            || cmd wifi set-wifi-enabled enabled 2>/dev/null \
+            || true
+    else
+        log_msg "[*] Wi-Fi was off before Mosey; leaving it off"
+    fi
 
     cmd wifi force-country-code disabled >/dev/null 2>&1 || true
     sleep 2
 
     rm -f "$STATE_DIR/wifi_was_on" "$STATE_DIR/wifi_saved" 2>/dev/null
 
-    log_msg "[-] Mosey disabled; Wi-Fi restored"
-    echo "Mosey disabled, Wi-Fi restored"
+    log_msg "[-] Mosey disabled; prior Wi-Fi state restored"
+    echo "Mosey disabled; prior Wi-Fi state restored"
     return 0
 }
 

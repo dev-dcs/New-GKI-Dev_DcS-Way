@@ -11,6 +11,7 @@ set -uo pipefail
 OUT="${1:-$PWD/Integrity_Tools}"
 REPO_ROOT="${2:-${GITHUB_WORKSPACE:-$PWD}}"
 rm -rf "$OUT"; mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 MAN="$OUT/MANIFEST.txt"; : > "$MAN"
 
 # name | owner/repo | space-separated asset globs, tried in order

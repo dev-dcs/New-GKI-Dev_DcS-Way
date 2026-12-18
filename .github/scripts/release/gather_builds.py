@@ -29,8 +29,16 @@ def stop(message):
     sys.exit(1)
 
 
+GH_TIMEOUT = 600
+
+
 def gh(*args, check=True):
-    done = subprocess.run(["gh", *args], capture_output=True, text=True)
+    try:
+        done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=GH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        if check:
+            stop(f"gh {' '.join(args[:4])}: no answer after {GH_TIMEOUT}s")
+        return subprocess.CompletedProcess(["gh", *args], 124, "", "timeout")
     if check and done.returncode != 0:
         stop(f"gh {' '.join(args[:4])}: {done.stderr.strip()[:400] or 'failed'}")
     return done
@@ -49,7 +57,8 @@ def api(path, every_page=False):
 
 
 def clean(text):
-    return re.sub(r"[^A-Za-z0-9._+-]+", "_", text).strip("_") or "file"
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]+", "_", text).strip("_")
+    return "file" if cleaned in ("", ".", "..") else cleaned
 
 
 def sha256(path):
@@ -97,8 +106,9 @@ def usable(run):
 
 
 def newest_run(workflow):
-    listing = api(f"repos/{REPO}/actions/workflows/{workflow['id']}/runs?status=completed&per_page={RUNS_TO_SCAN}")[0]
-    for run in listing["workflow_runs"]:
+    pages = api(f"repos/{REPO}/actions/workflows/{workflow['id']}/runs?status=completed&per_page={RUNS_TO_SCAN}")
+    listing = pages[0] if pages else {}
+    for run in listing.get("workflow_runs", []):
         if usable(run):
             artifacts = stored_artifacts(run["id"])
             if artifacts:
@@ -129,13 +139,41 @@ def pick_sources():
     return sources, left_out
 
 
+def raw_archive_extension(members):
+    names = {member.filename.lstrip("./") for member in members if not member.is_dir()}
+    if "AndroidManifest.xml" in names:
+        return ".apk"
+    if "toc.pb" in names:
+        return ".apks"
+    if "anykernel.sh" in names or "module.prop" in names:
+        return ".zip"
+    if "META-INF/MANIFEST.MF" in names:
+        return ".jar"
+    return None
+
+
+def extract_archive(archive, into):
+    root = into.resolve()
+    for member in archive.infolist():
+        target = (into / member.filename).resolve()
+        if target != root and root not in target.parents:
+            raise ValueError(f"artifact member escapes its destination: {member.filename}")
+        if ((member.external_attr >> 16) & 0o170000) == 0o120000:
+            raise ValueError(f"artifact contains an unsupported symlink: {member.filename}")
+    archive.extractall(into)
+
+
 def fetch(run, artifact, into):
     into.mkdir(parents=True)
     payload = WORK / "payload.bin"
-    with open(payload, "wb") as out:
-        done = subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"],
-                              stdout=out, stderr=subprocess.PIPE, text=True)
-    if done.returncode != 0:
+    try:
+        with open(payload, "wb") as out:
+            done = subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip"],
+                                  stdout=out, stderr=subprocess.PIPE, timeout=GH_TIMEOUT)
+        failed = done.returncode != 0
+    except subprocess.TimeoutExpired:
+        failed = True
+    if failed:
         payload.unlink(missing_ok=True)
         again = gh("run", "download", str(run["id"]), "--repo", REPO, "--name", artifact["name"], "--dir", str(into), check=False)
         return again.returncode == 0
@@ -144,14 +182,18 @@ def fetch(run, artifact, into):
         shutil.move(payload, into / name)
         return True
     with zipfile.ZipFile(payload) as archive:
-        inside = [Path(member.filename).name for member in archive.infolist() if not member.is_dir()]
-        wrapped = not name.lower().endswith(ZIP_BASED) or artifact["name"] in inside
+        members = archive.infolist()
+        inside = [Path(member.filename).name for member in members if not member.is_dir()]
+        extension = raw_archive_extension(members)
+        has_archive_suffix = name.lower().endswith(ZIP_BASED)
+        wrapped = artifact["name"] in inside or name in inside or (not has_archive_suffix and extension is None)
         if wrapped:
-            archive.extractall(into)
+            extract_archive(archive, into)
     if wrapped:
         payload.unlink()
     else:
-        shutil.move(payload, into / name)
+        output_name = name if has_archive_suffix else name + (extension or ".zip")
+        shutil.move(payload, into / output_name)
     return True
 
 
@@ -305,4 +347,5 @@ def main():
             out.write(f"{section}\n\nRelease: {url}\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

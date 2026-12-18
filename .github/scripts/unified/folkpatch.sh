@@ -9,9 +9,8 @@ IMG="$GITHUB_WORKSPACE/AnyKernel3/Image"
 if [ ! -f "$IMG" ]; then echo "::error::FolkPatch: no AnyKernel3/Image to prepatch - the stock build above did not produce one"; exit 1; fi
 
 SKEY="${APATCH_SUPERKEY:-}"
-[ -n "$SKEY" ] || SKEY="$(jq -r '.inputs.superkey // empty' "$GITHUB_EVENT_PATH")"
 if [ -z "$SKEY" ]; then
-  echo "::error::ci_prepatch needs a SuperKey and blank is no longer rolled for you - a random key printed in CI logs on a public repo is a root-equivalent leak. Generate one yourself: openssl rand -hex 8"
+  echo "::error::ci_prepatch requires the APATCH_SUPERKEY repository secret. Generate it with: openssl rand -hex 8"
   exit 1
 fi
 echo "::add-mask::$SKEY"

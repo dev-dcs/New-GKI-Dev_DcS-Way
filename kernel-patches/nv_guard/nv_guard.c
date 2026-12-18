@@ -21,46 +21,94 @@
  *
  * @Dev_DcS
  */
+#include <linux/dcache.h>
+#include <linux/fcntl.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/lsm_hooks.h>
-#include <linux/fs.h>
-#include <linux/fcntl.h>
-#include <linux/dcache.h>
-#include <linux/string.h>
 #include <linux/moduleparam.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/version.h>
 
 struct mnt_idmap;
 
 static int nvg_enforce = 1;
 static bool nvg_unlocked;
+static DEFINE_SPINLOCK(nvg_names_lock);
 static char nvg_names[256] = "nv_protected.bin";
+
+static int nvg_names_set(const char *val, const struct kernel_param *kp)
+{
+	char tmp[sizeof(nvg_names)];
+	unsigned long flags;
+
+	if (!val)
+		return -EINVAL;
+	if (strscpy(tmp, val, sizeof(tmp)) < 0)
+		return -ENOSPC;
+
+	spin_lock_irqsave(&nvg_names_lock, flags);
+	strscpy(nvg_names, tmp, sizeof(nvg_names));
+	spin_unlock_irqrestore(&nvg_names_lock, flags);
+	return 0;
+}
+
+static int nvg_names_get(char *buf, const struct kernel_param *kp)
+{
+	char tmp[sizeof(nvg_names)];
+	unsigned long flags;
+
+	spin_lock_irqsave(&nvg_names_lock, flags);
+	strscpy(tmp, nvg_names, sizeof(tmp));
+	spin_unlock_irqrestore(&nvg_names_lock, flags);
+	return sysfs_emit(buf, "%s\n", tmp);
+}
+
+static const struct kernel_param_ops nvg_names_ops = {
+	.set = nvg_names_set,
+	.get = nvg_names_get,
+};
 
 module_param_named(enforce, nvg_enforce, int, 0644);
 MODULE_PARM_DESC(enforce, "1 = guard the protected NV blob, 0 = stand down");
 module_param_named(unlocked, nvg_unlocked, bool, 0644);
 MODULE_PARM_DESC(unlocked, "1 = temporarily allow writes (for a real recalibration)");
-module_param_string(names, nvg_names, sizeof(nvg_names), 0644);
+module_param_cb(names, &nvg_names_ops, NULL, 0644);
 MODULE_PARM_DESC(names, "comma-separated basenames to protect (default nv_protected.bin)");
 
-/* cheap because these files are opened rarely; no allocation on the path */
 static bool nvg_match(const char *base)
 {
-	const char *p = nvg_names;
+	char list[sizeof(nvg_names)];
+	unsigned long flags;
+	const char *p;
 	size_t blen;
 
 	if (!base || !*base)
 		return false;
 
-	blen = strlen(base);
-	while (*p) {
-		size_t tlen = strcspn(p, ",\n");
+	spin_lock_irqsave(&nvg_names_lock, flags);
+	strscpy(list, nvg_names, sizeof(list));
+	spin_unlock_irqrestore(&nvg_names_lock, flags);
 
-		if (tlen == blen && !memcmp(p, base, blen))
+	blen = strlen(base);
+	p = list;
+	while (*p) {
+		size_t raw_len, start = 0, end;
+
+		raw_len = strcspn(p, ",\r\n");
+		end = raw_len;
+		while (start < end && (p[start] == ' ' || p[start] == '\t'))
+			start++;
+		while (end > start && (p[end - 1] == ' ' || p[end - 1] == '\t'))
+			end--;
+
+		if (end - start == blen && !memcmp(p + start, base, blen))
 			return true;
-		p += tlen;
+
+		p += raw_len;
 		if (*p)
 			p++;
 	}
@@ -72,6 +120,9 @@ static bool nvg_match_dentry(struct dentry *dentry)
 	struct name_snapshot snap;
 	bool hit;
 
+	if (!dentry)
+		return false;
+
 	take_dentry_name_snapshot(&snap, dentry);
 	hit = nvg_match(snap.name.name);
 	release_dentry_name_snapshot(&snap);
@@ -80,18 +131,19 @@ static bool nvg_match_dentry(struct dentry *dentry)
 
 static inline bool nvg_passive(void)
 {
-	return !nvg_enforce || nvg_unlocked;
+	return !READ_ONCE(nvg_enforce) || READ_ONCE(nvg_unlocked);
 }
 
 static int nvg_file_open(struct file *file)
 {
-	struct dentry *dentry = file->f_path.dentry;
+	struct dentry *dentry;
 
 	if (nvg_passive())
 		return 0;
 	if (!(file->f_mode & FMODE_WRITE) && !(file->f_flags & O_TRUNC))
 		return 0;
 
+	dentry = file->f_path.dentry;
 	if (nvg_match_dentry(dentry)) {
 		pr_warn_ratelimited("nv_guard: blocked write-open of '%pd' by %s(%d)\n",
 				    dentry, current->comm, current->pid);
@@ -104,9 +156,9 @@ static int nvg_inode_unlink(struct inode *dir, struct dentry *dentry)
 {
 	if (nvg_passive())
 		return 0;
-	if (nvg_match(dentry->d_name.name)) {
-		pr_warn_ratelimited("nv_guard: blocked unlink of '%s' by %s(%d)\n",
-				    dentry->d_name.name, current->comm, current->pid);
+	if (nvg_match_dentry(dentry)) {
+		pr_warn_ratelimited("nv_guard: blocked unlink of '%pd' by %s(%d)\n",
+				    dentry, current->comm, current->pid);
 		return -EPERM;
 	}
 	return 0;
@@ -117,8 +169,7 @@ static int nvg_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
 {
 	if (nvg_passive())
 		return 0;
-	if (nvg_match(old_dentry->d_name.name) ||
-	    nvg_match(new_dentry->d_name.name)) {
+	if (nvg_match_dentry(old_dentry) || nvg_match_dentry(new_dentry)) {
 		pr_warn_ratelimited("nv_guard: blocked rename touching protected NV by %s(%d)\n",
 				    current->comm, current->pid);
 		return -EPERM;
@@ -131,7 +182,7 @@ static int nvg_inode_link(struct dentry *old_dentry, struct inode *dir,
 {
 	if (nvg_passive())
 		return 0;
-	if (nvg_match_dentry(old_dentry) || nvg_match(new_dentry->d_name.name)) {
+	if (nvg_match_dentry(old_dentry) || nvg_match_dentry(new_dentry)) {
 		pr_warn_ratelimited("nv_guard: blocked hard link touching protected NV by %s(%d)\n",
 				    current->comm, current->pid);
 		return -EPERM;
@@ -196,7 +247,7 @@ static int __init nvg_init(void)
 	security_add_hooks(nvg_hooks, ARRAY_SIZE(nvg_hooks), "nv_guard");
 #endif
 	pr_info("nv_guard: watching [%s] (enforce=%d unlocked=%d)\n",
-		nvg_names, nvg_enforce, nvg_unlocked);
+		nvg_names, READ_ONCE(nvg_enforce), READ_ONCE(nvg_unlocked));
 	return 0;
 }
 

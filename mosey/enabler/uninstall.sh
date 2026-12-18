@@ -30,7 +30,8 @@ if [ -n "$BRIDGE_PID" ]; then
 fi
 
 WATCHDOG_PID=$(cat "$STATE_DIR/watchdog.pid" 2>/dev/null)
-if [ -n "$WATCHDOG_PID" ]; then
+if [ -n "$WATCHDOG_PID" ] && [ -r "/proc/$WATCHDOG_PID/cmdline" ] \
+    && tr '\000' ' ' < "/proc/$WATCHDOG_PID/cmdline" 2>/dev/null | grep -q 'mosey-control.sh watchdog'; then
     kill "$WATCHDOG_PID" 2>/dev/null
     log -t "$LOG_TAG" "[✓] Stopped shim watchdog (PID: $WATCHDOG_PID)"
 fi

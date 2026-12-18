@@ -9,6 +9,7 @@
     --bg: #1a1a2e;
     --card: #16213e;
     --accent: #0f3460;
+    --focus: #4cc2ff;
     --green: #00c853;
     --red: #ff1744;
     --gray: #546e7a;
@@ -23,6 +24,17 @@
     color: var(--text);
     padding: 16px;
     min-height: 100vh;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
   .card {
     background: var(--card);
@@ -56,13 +68,14 @@
     width: 56px;
     height: 30px;
     background: var(--gray);
+    border: none;
     border-radius: 15px;
     cursor: pointer;
     transition: background 0.3s;
     flex-shrink: 0;
   }
   .switch.on { background: var(--green); }
-  .switch.loading { opacity: 0.6; pointer-events: none; }
+  .switch.loading, .switch:disabled { opacity: 0.6; cursor: not-allowed; }
   .switch::after {
     content: '';
     position: absolute;
@@ -73,6 +86,10 @@
     transition: transform 0.3s;
   }
   .switch.on::after { transform: translateX(26px); }
+  .switch:focus-visible, .btn:focus-visible, .footer button:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
 
   .status-grid {
     display: grid;
@@ -127,7 +144,8 @@
     cursor: pointer;
     transition: opacity 0.2s;
   }
-  .btn:active { opacity: 0.7; }
+  .btn:active:not(:disabled) { opacity: 0.7; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
   .toast {
     position: fixed;
@@ -153,68 +171,86 @@
     color: var(--text-dim);
     margin-top: 24px;
   }
-  .footer a { color: var(--accent); }
+  .footer .link-btn {
+    background: none;
+    border: none;
+    color: var(--focus);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
 
   @media (prefers-color-scheme: light) {
     :root {
       --bg: #f5f5f5;
       --card: #ffffff;
       --accent: #1976d2;
+      --focus: #1565c0;
       --text: #212121;
-      --text-dim: #757575;
+      --text-dim: #616161;
     }
+    .btn { color: #ffffff; }
     .log-box { background: #f0f0f0; color: #1a237e; }
     .status-item { background: rgba(0,0,0,0.04); }
   }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1>🛩️ Mosey: AirDrop <small>v1.30</small></h1>
-    <p style="font-size:13px;color:var(--text-dim);margin-top:4px;">
-      Bada AWDL 发现桥接 &middot; 启用后自动断开 Wi-Fi
-    </p>
+  <main>
+    <div class="card">
+      <h1><span aria-hidden="true">🛩️</span> Mosey: AirDrop <small>v1.30</small></h1>
+      <p style="font-size:13px;color:var(--text-dim);margin-top:4px;">
+        Bada AWDL 发现桥接 &middot; 启用后自动断开 Wi-Fi
+      </p>
 
-    <div class="switch-container">
-      <span class="switch-label" id="switchLabel">Mosey 服务</span>
-      <div class="switch" id="mainSwitch" onclick="toggleMosey()"></div>
+      <div class="switch-container">
+        <span class="switch-label" id="switchLabel">Mosey 服务</span>
+        <button
+          type="button"
+          class="switch"
+          id="mainSwitch"
+          role="switch"
+          aria-checked="false"
+          aria-labelledby="switchLabel"
+          aria-describedby="switchSub"
+          onclick="toggleMosey()">
+        </button>
+      </div>
+      <div id="switchSub" aria-live="polite" style="font-size:12px;color:var(--text-dim);margin-bottom:4px;">检测中...</div>
+
+      <div class="status-grid" id="statusGrid" aria-live="polite">
+        <div class="status-item" data-key="mosey_server"><span class="status-dot dot-na" aria-hidden="true"></span><span class="status-text">mosey_server</span><span class="sr-only status-sr">：未知</span></div>
+        <div class="status-item" data-key="mosey_bridge"><span class="status-dot dot-na" aria-hidden="true"></span><span class="status-text">mosey_bridge</span><span class="sr-only status-sr">：未知</span></div>
+        <div class="status-item" data-key="shim"><span class="status-dot dot-na" aria-hidden="true"></span><span class="status-text">shim</span><span class="sr-only status-sr">：未知</span></div>
+        <div class="status-item" data-key="Wi-Fi"><span class="status-dot dot-na" aria-hidden="true"></span><span class="status-text">Wi-Fi</span><span class="sr-only status-sr">：未知</span></div>
+        <div class="status-item" data-key="mosey0"><span class="status-dot dot-na" aria-hidden="true"></span><span class="status-text">mosey0</span><span class="sr-only status-sr">：未知</span></div>
+        <div class="status-item" data-key="wonder.ko"><span class="status-dot dot-na" aria-hidden="true"></span><span class="status-text">wonder.ko</span><span class="sr-only status-sr">：未知</span></div>
+      </div>
     </div>
-    <div id="switchSub" style="font-size:12px;color:var(--text-dim);margin-bottom:4px;">检测中...</div>
 
-    <div class="status-grid" id="statusGrid">
-      <div class="status-item"><span class="status-dot dot-na"></span> mosey_server</div>
-      <div class="status-item"><span class="status-dot dot-na"></span> mosey_bridge</div>
-      <div class="status-item"><span class="status-dot dot-na"></span> shim</div>
-      <div class="status-item"><span class="status-dot dot-na"></span> Wi-Fi</div>
-      <div class="status-item"><span class="status-dot dot-na"></span> mosey0</div>
-      <div class="status-item"><span class="status-dot dot-na"></span> wonder.ko</div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:14px;font-weight:600;"><span aria-hidden="true">📋</span> 最近日志</span>
+        <button type="button" class="btn" id="btnLog" onclick="loadLog()">刷新日志</button>
+      </div>
+      <div class="log-box" id="logBox" role="log" aria-label="最近日志"></div>
     </div>
-  </div>
+  </main>
 
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <span style="font-size:14px;font-weight:600;">📋 最近日志</span>
-      <button class="btn" onclick="loadLog()">刷新日志</button>
-    </div>
-    <div class="log-box" id="logBox"></div>
-  </div>
-
-  <div class="footer">
+  <footer class="footer">
     基于 KernelSU WebUI &middot;
-    <a href="#" onclick="refreshAll()">刷新状态</a>
-  </div>
+    <button type="button" class="link-btn" onclick="refreshAll()">刷新状态</button>
+  </footer>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script>
-// ── KernelSU JS Bridge ──
-// KernelSU 将原生 API 注入为 window.ksu（不是 window.KernelSU！）
-// ksu.exec(cmd) 同步返回 stdout; ksu.exec(cmd, options, cb) 异步回调
 const KSU = window.ksu || {};
+var toastTimer = null;
 
-function ksuExec(cmd) {
-  // 返回 Promise<{errno, stdout, stderr}>
-  // 使用异步回调版本获取完整返回信息
+function ksuExec(cmd, timeoutMs) {
+  var limit = timeoutMs || 30000;
   return new Promise(function(resolve) {
     try {
       if (typeof KSU.exec !== 'function') {
@@ -222,17 +258,18 @@ function ksuExec(cmd) {
         return;
       }
       var cbName = 'ksu_cb_' + Date.now() + '_' + Math.floor(Math.random() * 99999);
+      var timer = setTimeout(function() {
+        if (window[cbName]) {
+          delete window[cbName];
+          resolve({ errno: -1, stdout: '', stderr: 'Command timed out after ' + Math.round(limit / 1000) + 's' });
+        }
+      }, limit);
       window[cbName] = function(errno, stdout, stderr) {
-        resolve({ errno: errno || 0, stdout: stdout || '', stderr: stderr || '' });
+        clearTimeout(timer);
         delete window[cbName];
+        resolve({ errno: errno || 0, stdout: stdout || '', stderr: stderr || '' });
       };
       KSU.exec(cmd, JSON.stringify({}), cbName);
-      // 30秒超时保护（webui enable 需要启动 LOWI+获取国家码）
-      setTimeout(function() {
-        if (window[cbName]) {
-          window[cbName](-1, '', 'Command timed out after 30s');
-        }
-      }, 30000);
     } catch (e) {
       resolve({ errno: -1, stdout: '', stderr: String(e) });
     }
@@ -242,10 +279,9 @@ function ksuExec(cmd) {
 function ksuToast(msg) {
   try {
     if (typeof KSU.toast === 'function') KSU.toast(msg);
-  } catch(e) {}
+  } catch (e) {}
 }
 
-// ── DOM references ──
 var mainSwitch  = document.getElementById('mainSwitch');
 var switchLabel = document.getElementById('switchLabel');
 var switchSub   = document.getElementById('switchSub');
@@ -253,117 +289,136 @@ var statusGrid  = document.getElementById('statusGrid');
 var logBox      = document.getElementById('logBox');
 var toastEl     = document.getElementById('toast');
 
-// ── helpers ──
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.add('show');
-  setTimeout(function() { toastEl.classList.remove('show'); }, 3000);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(function() {
+    toastEl.classList.remove('show');
+    toastTimer = null;
+  }, 3000);
   ksuToast(msg);
 }
 
 function setDot(el, state) {
   var dot = el.querySelector('.status-dot');
-  if (!dot) return;
-  dot.className = 'status-dot';
-  if (state === true) dot.classList.add('dot-up');
-  else if (state === false) dot.classList.add('dot-down');
-  else dot.classList.add('dot-na');
+  if (dot) {
+    dot.className = 'status-dot';
+    if (state === true) dot.classList.add('dot-up');
+    else if (state === false) dot.classList.add('dot-down');
+    else dot.classList.add('dot-na');
+  }
+  var sr = el.querySelector('.status-sr');
+  if (sr) {
+    if (state === true) sr.textContent = '：运行中';
+    else if (state === false) sr.textContent = '：未运行';
+    else sr.textContent = '：未知';
+  }
 }
 
-// ── parse status JSON from mosey-control.sh ──
+function setSwitchState(on) {
+  if (on) {
+    mainSwitch.classList.add('on');
+    mainSwitch.setAttribute('aria-checked', 'true');
+  } else {
+    mainSwitch.classList.remove('on');
+    mainSwitch.setAttribute('aria-checked', 'false');
+  }
+}
+
 function refreshAll() {
-  ksuExec('/data/adb/modules/mosey-enabler/mosey-control.sh webui status').then(function(res) {
+  ksuExec('/data/adb/modules/mosey-enabler/mosey-control.sh webui status', 30000).then(function(res) {
     if (res.errno !== 0) {
       showToast('状态查询失败: ' + (res.stderr || res.stdout).slice(0, 80));
       return;
     }
     try {
       renderStatus(JSON.parse(res.stdout));
-    } catch(e) {
+    } catch (e) {
       showToast('状态解析失败: ' + e.message);
     }
   });
-  return false; // for onclick
+  return false;
 }
 
 function renderStatus(s) {
-  // toggle switch
   var on = s.enabled === true || s.enabled === 'true';
-  if (on) { mainSwitch.classList.add('on'); } else { mainSwitch.classList.remove('on'); }
+  setSwitchState(on);
   switchLabel.textContent = on ? 'Mosey 已启用' : 'Mosey 已关闭';
   switchSub.textContent = on
     ? 'AirDrop 正在运行，Wi-Fi 已断开'
     : '点击开关启用 AirDrop（将断开 Wi-Fi）';
 
-  // grid items
-  var items = statusGrid.querySelectorAll('.status-item');
   var statusMap = {
-    'mosey_server':  s.native_running,
-    'mosey_bridge':  s.bridge_running,
-    'shim':          s.shim_running,
-    'Wi-Fi':         s.wifi_connected,
-    'mosey0':        s.mosey0_exists,
-    'wonder.ko':     s.wonder_loaded,
+    'mosey_server': s.native_running,
+    'mosey_bridge': s.bridge_running,
+    'shim':         s.shim_running,
+    'Wi-Fi':        s.wifi_connected,
+    'mosey0':       s.mosey0_exists,
+    'wonder.ko':    s.wonder_loaded,
   };
-  items.forEach(function(el) {
-    for (var name in statusMap) {
-      if (!statusMap.hasOwnProperty(name)) continue;
-      if (el.textContent.indexOf(name) !== -1) {
-        setDot(el, statusMap[name]);
-        if (name === 'Wi-Fi') {
-          el.innerHTML = '<span class="status-dot"></span> Wi-Fi ' + (statusMap[name] === true ? '已连接' : '已断开');
-        } else if (name === 'mosey0') {
-          el.innerHTML = '<span class="status-dot"></span> mosey0 ' + (statusMap[name] === true ? '存在' : '不存在');
-        }
-        break;
+  statusGrid.querySelectorAll('.status-item').forEach(function(el) {
+    var key = el.getAttribute('data-key');
+    if (!key || !Object.prototype.hasOwnProperty.call(statusMap, key)) return;
+    var val = statusMap[key];
+    var textEl = el.querySelector('.status-text');
+    if (textEl) {
+      if (key === 'Wi-Fi') {
+        textEl.textContent = 'Wi-Fi ' + (val === true ? '已连接' : '已断开');
+      } else if (key === 'mosey0') {
+        textEl.textContent = 'mosey0 ' + (val === true ? '存在' : '不存在');
       }
     }
+    setDot(el, val);
   });
 }
 
-// ── toggle ──
 var toggling = false;
 function toggleMosey() {
   if (toggling) return;
   toggling = true;
+  mainSwitch.disabled = true;
   mainSwitch.classList.add('loading');
+  mainSwitch.setAttribute('aria-busy', 'true');
 
   var currentlyOn = mainSwitch.classList.contains('on');
   var action = currentlyOn ? 'disable' : 'enable';
   var verb = currentlyOn ? '关闭' : '开启';
 
   switchSub.textContent = '正在' + verb + ' Mosey...';
-  ksuExec('/data/adb/modules/mosey-enabler/mosey-control.sh webui ' + action).then(function(res) {
+  ksuExec('/data/adb/modules/mosey-enabler/mosey-control.sh webui ' + action, 90000).then(function(res) {
     if (res.errno === 0) {
       showToast('Mosey ' + verb + '成功');
       refreshAll();
     } else {
       showToast(verb + '失败: ' + (res.stderr || res.stdout).slice(0, 60));
-      if (currentlyOn) { mainSwitch.classList.add('on'); } else { mainSwitch.classList.remove('on'); }
+      setSwitchState(currentlyOn);
       switchSub.textContent = '操作失败，请重试';
     }
+    mainSwitch.disabled = false;
     mainSwitch.classList.remove('loading');
+    mainSwitch.removeAttribute('aria-busy');
     toggling = false;
   });
 }
 
-// ── logs ──
 function loadLog() {
+  var btn = document.getElementById('btnLog');
+  if (btn) btn.disabled = true;
   logBox.textContent = '加载中...';
-  ksuExec('/data/adb/modules/mosey-enabler/mosey-control.sh webui log').then(function(res) {
+  ksuExec('/data/adb/modules/mosey-enabler/mosey-control.sh webui log', 30000).then(function(res) {
     if (res.errno === 0 && res.stdout && res.stdout.trim()) {
       logBox.textContent = res.stdout;
     } else {
       logBox.textContent = '(无日志 / 模块尚未运行)';
     }
+    if (btn) btn.disabled = false;
   });
-  return false; // for onclick
+  return false;
 }
 
-// ── auto-load on startup ──
 refreshAll();
 loadLog();
-
 </script>
 </body>
 </html>

@@ -3,7 +3,7 @@ set -eo pipefail
 . "$(dirname "$0")/lib.sh"
 
 cd kernel_workspace
-cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+cfg="$(built_config)"
 [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify susfs, refusing to guess"; exit 1; }
 if susfs_driver; then
   grep -q "^CONFIG_KSU_SUSFS=y" "$cfg" || { echo "::error::CONFIG_KSU_SUSFS is not in $cfg - the driver offers no such symbol, so susfs.o never compiled. This would have shipped as a 'susfs' build with zero susfs in it."; exit 1; }
@@ -30,8 +30,11 @@ if [ -n "$missing" ]; then
 fi
 echo "[+] netfilter verified: NFQUEUE, conntrack and connmark are built in"
 
+feature_rc=0
 for pair in bbg:BBG nv:NV_WRITE_GUARD ntsync:NTSYNC net:TCP_CONG_BBR nlmon:NLMON hide_shell_su:SELINUX_HIDE_SHELL_SU_TRANS droidspaces:SYSVIPC bpf:DEBUG_INFO_BTF bootspoof:DEVDCS_BOOTSTATE_SPOOF; do
   if has "${pair%%:*}" && ! grep -q "^CONFIG_${pair##*:}=[ym]" "$cfg"; then
-    echo "::warning::feature '${pair%%:*}' was asked for but CONFIG_${pair##*:} is not in the built .config"
+    echo "::error::feature '${pair%%:*}' was requested but CONFIG_${pair##*:} is absent from $cfg"
+    feature_rc=1
   fi
 done
+exit "$feature_rc"

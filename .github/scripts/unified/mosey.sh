@@ -21,12 +21,12 @@ for i in out/dist/Image bazel-bin/common/${KTARGET:-kernel_aarch64}/Image; do
 done
 [ -n "$img" ] || img="$(find . -maxdepth 5 -type f -name Image 2>/dev/null | head -n1 || true)"
 if [ -z "$cfg" ] || [ -z "$img" ]; then
-  echo "::warning::Mosey: no .config/Image found for this family, skipping module (kernel zip unaffected)"
-  exit 0
+  echo "::error::Mosey: no .config/Image found for this family"
+  exit 1
 fi
 
 krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"
-[ -n "$krel" ] || krel="${RESOLVED_KVER}"
+[ -n "$krel" ] || { echo "::error::Mosey: could not read the kernel release from $img"; exit 1; }
 
 clang_ver="$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants 2>/dev/null | head -n1 || true)"
 clang_bin="$(sed -n 's/^CLANG_PREBUILT_BIN=//p' common/build.config.common 2>/dev/null | head -n1 || true)"
@@ -38,8 +38,8 @@ if [ ! -x "$clang_bin/clang" ]; then
   clang_bin="$(find prebuilts*/clang/host/linux-x86 -maxdepth 2 -path '*/clang-r*/bin' -type d 2>/dev/null | sort -V | tail -n1 || true)"
 fi
 if [ -z "$clang_bin" ] || [ ! -x "$clang_bin/clang" ]; then
-  echo "::warning::Mosey: no prebuilt clang found, skipping module (kernel zip unaffected)"
-  exit 0
+  echo "::error::Mosey: no prebuilt clang found"
+  exit 1
 fi
 export PATH="$PWD/$clang_bin:$PATH"
 
@@ -56,7 +56,14 @@ echo "$krel" > "$OBJ/include/config/kernel.release"
 printf '#define UTS_RELEASE "%s"\n' "$krel" > "$OBJ/include/generated/utsrelease.h"
 
 sv="$(find "bazel-bin/common/${KTARGET:-kernel_aarch64}" out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
-if [ -n "$sv" ]; then cp "$sv" "$OBJ/Module.symvers"; else echo "::warning::Mosey: no symvers, core symbols unversioned"; fi
+if [ -n "$sv" ]; then
+  cp "$sv" "$OBJ/Module.symvers"
+elif grep -q '^CONFIG_MODVERSIONS=y' "$OBJ/.config"; then
+  echo "::error::Mosey: CONFIG_MODVERSIONS is enabled but Module.symvers/vmlinux.symvers is missing"
+  exit 1
+else
+  echo "::warning::Mosey: no symvers; continuing only because CONFIG_MODVERSIONS is disabled"
+fi
 : > "$OBJ/.module_tree_ready"
 
 "${mk[@]}" M="$SRC" KBUILD_MODPOST_WARN=1 modules
@@ -66,7 +73,7 @@ vermagic="$(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
 echo "[+] built wonder_mosey_wild.ko  vermagic: $vermagic"
 case "$vermagic" in
   "$krel "*) ;;
-  *) echo "::warning::Mosey: vermagic '$vermagic' does not start with $krel" ;;
+  *) echo "::error::Mosey: vermagic '$vermagic' does not start with $krel"; exit 1 ;;
 esac
 
 ENABLER="$GITHUB_WORKSPACE/mosey/enabler"
@@ -78,12 +85,14 @@ if [ -d "$ENABLER" ]; then
   rm -f "$PKG/NOTICE-wonder.md"
   MODNAME="Mosey-enabler"
   if [ -f "$ENABLER/blobs.manifest" ]; then
-    MOSEY_SHIM_BASE="${MOSEY_SHIM_BASE:-}" bash "$GITHUB_WORKSPACE/tools/fetch-blobs.sh" "$ENABLER/blobs.manifest" "$PKG" \
-      || echo "::warning::Mosey enabler: blob fetch reported errors; the shim may be absent from the zip. Set the MOSEY_SHIM_BASE repo variable to where you host the GPLv2 shim APKs."
+    MOSEY_SHIM_BASE="${MOSEY_SHIM_BASE:-}" bash "$GITHUB_WORKSPACE/tools/fetch-blobs.sh" "$ENABLER/blobs.manifest" "$PKG" || {
+      echo "::error::Mosey enabler: required shim blobs failed checksum validation or download"
+      exit 1
+    }
     rm -f "$PKG/blobs.manifest"
   fi
   for a in system_ext/priv-app/MoseyBridgeShim/MoseyBridgeShim.apk payload/MoseyBridgeShim.apk; do
-    [ -s "$PKG/$a" ] || echo "::warning::Mosey enabler: $a missing from the zip - fetch-blobs couldn't place it (check the MOSEY_SHIM_BASE repo variable and the manifest URLs). customize.sh will flag it on-device."
+    [ -s "$PKG/$a" ] || { echo "::error::Mosey enabler: required payload is missing: $a"; exit 1; }
   done
 else
   echo "[+] No mosey/enabler in repo; shipping the minimal wonder loader module"

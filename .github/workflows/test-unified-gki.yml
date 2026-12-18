@@ -119,10 +119,6 @@ on:
           - hide_env
           - none
         default: xechide
-      superkey:
-        description: "APatch family + 'prepatch' feature only: SuperKey to bake in. Prefer the APATCH_SUPERKEY repository secret; this input is read from the event payload and masked."
-        type: string
-        default: ""
 
 jobs:
   plan:

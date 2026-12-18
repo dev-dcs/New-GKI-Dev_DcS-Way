@@ -25,6 +25,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/atomic.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/etherdevice.h>
@@ -56,6 +57,7 @@ enum wonder_subcmd {
 #endif
 
 static struct wiphy *wonder_wiphy;
+static atomic_t wonder_exiting = ATOMIC_INIT(0);
 
 /* ---- module params ---------------------------------------------------- */
 
@@ -149,6 +151,8 @@ static struct wireless_dev *wonder_add_iface(struct wiphy *wiphy, const char *na
 	int count = 0;
 	int err;
 
+	if (atomic_read(&wonder_exiting))
+		return ERR_PTR(-ENODEV);
 	if (type != NL80211_IFTYPE_MONITOR)
 		return ERR_PTR(-EOPNOTSUPP);
 
@@ -384,6 +388,10 @@ static void __exit wonder_exit(void)
 	struct wireless_dev *wdev, *tmp;
 	struct wiphy *wiphy = wonder_wiphy;
 
+	if (!wiphy)
+		return;
+
+	atomic_set(&wonder_exiting, 1);
 	rtnl_lock();
 #ifdef WONDER_WIPHY_MTX
 	wiphy_lock(wiphy);
@@ -397,6 +405,7 @@ static void __exit wonder_exit(void)
 
 	wiphy_unregister(wiphy);
 	wiphy_free(wiphy);
+	wonder_wiphy = NULL;
 }
 
 module_init(wonder_init);

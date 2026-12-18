@@ -6,16 +6,16 @@ has() {
 }
 
 is_apatch() {
-  case "$ROOT_VARIANT" in FolkPatch|APatch|Aster) return 0 ;; esac
+  case "${ROOT_VARIANT:-}" in FolkPatch|APatch|Aster) return 0 ;; esac
   return 1
 }
 
 is_ksu() {
-  [ "$ROOT_VARIANT" != "NoRoot" ] && ! is_apatch
+  [ "${ROOT_VARIANT:-}" != "NoRoot" ] && ! is_apatch
 }
 
 susfs_sources() {
-  has susfs && [ "$ROOT_VARIANT" != "KowSU" ] && [ "$ROOT_VARIANT" != "NoRoot" ]
+  has susfs && [ "${ROOT_VARIANT:-}" != "KowSU" ] && [ "${ROOT_VARIANT:-}" != "NoRoot" ]
 }
 
 susfs_driver() {
@@ -27,6 +27,18 @@ state_of() {
 }
 
 built_config() {
-  find "$GITHUB_WORKSPACE/kernel_workspace/bazel-bin/common" "$GITHUB_WORKSPACE/kernel_workspace/out" \
+  local root="$GITHUB_WORKSPACE/kernel_workspace"
+  local target="${KTARGET:-kernel_aarch64}"
+  local candidate
+  for candidate in \
+    "$root/bazel-bin/common/${target}_config/out_dir/.config" \
+    "$root/out/dist/.config" \
+    "$root/out/.config"; do
+    if [ -f "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  find "$root/bazel-bin/common/$target" "$root/out" \
     -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true
 }

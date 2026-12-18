@@ -46,6 +46,11 @@ static const struct devdcs_token devdcs_tokens[] __initconst = {
 	{ "androidboot.selinux",             "enforcing" },
 };
 
+static inline bool devdcs_is_sep(char c)
+{
+	return c == ' ' || c == '\t';
+}
+
 static void __init devdcs_rewrite(char *line, const char *key, const char *val)
 {
 	size_t klen = strlen(key);
@@ -56,13 +61,13 @@ static void __init devdcs_rewrite(char *line, const char *key, const char *val)
 		char *v, *end;
 		size_t vlen;
 
-		if ((p != line && p[-1] != ' ') || p[klen] != '=') {
+		if ((p != line && !devdcs_is_sep(p[-1])) || p[klen] != '=') {
 			p += klen;
 			continue;
 		}
 
 		v = p + klen + 1;
-		for (end = v; *end && *end != ' '; end++)
+		for (end = v; *end && !devdcs_is_sep(*end); end++)
 			;
 		vlen = end - v;
 

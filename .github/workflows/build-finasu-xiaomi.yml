@@ -661,29 +661,30 @@ jobs:
             sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$DRIVERS_DIR/Kconfig"
           fi
 
-          if [ "${{ matrix.root_variant }}" = "FinaSU" ] && [ -f "$ROOT_DIR/kernel/Kbuild" ]; then
-            FINA_SZ="0x02cc"
-            FINA_HASH="2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
-            FMGR="$(ls "$GITHUB_WORKSPACE"/managers/*.apk 2>/dev/null | head -1 || true)"
+          if [ "${{ matrix.root_variant }}" = "FinaSU" ]; then
+            [ -f "$ROOT_DIR/kernel/Kbuild" ] || { echo "::error::FinaSU: kernel/Kbuild is missing"; exit 1; }
+            FMGR="$(find "$GITHUB_WORKSPACE/managers" -maxdepth 1 -type f -name '*.apk' -print 2>/dev/null | sort | head -n1 || true)"
             if [ -z "$FMGR" ]; then
               mkdir -p "$RUNNER_TEMP/fmgr"
               GH_TOKEN="${{ github.token }}" gh release download --repo LyraVoid/FinaSU --pattern '*.apk' --dir "$RUNNER_TEMP/fmgr" 2>/dev/null || true
-              FMGR="$(ls "$RUNNER_TEMP"/fmgr/*.apk 2>/dev/null | head -1 || true)"
+              FMGR="$(find "$RUNNER_TEMP/fmgr" -maxdepth 1 -type f -name '*.apk' -print 2>/dev/null | sort | head -n1 || true)"
             fi
-            if [ -n "$FMGR" ] && [ -f "$GITHUB_WORKSPACE/scripts/apk_sig.py" ]; then
-              SIG="$(python3 "$GITHUB_WORKSPACE/scripts/apk_sig.py" "$FMGR" 2>/dev/null || true)"
-              if printf '%s' "$SIG" | grep -qE '^0x[0-9a-f]+ [0-9a-f]{64}$'; then
-                FINA_SZ="${SIG%% *}"; FINA_HASH="${SIG##* }"
-                echo "[+] FinaSU manager sig computed from $(basename "$FMGR"): $FINA_SZ"
-              else
-                echo "::warning::FinaSU: live sig compute failed; using known v1.4.x fallback"
-              fi
+            [ -n "$FMGR" ] || { echo "::error::FinaSU: no manager APK; refusing to bake a stale signer identity"; exit 1; }
+            SIG="$(python3 "$GITHUB_WORKSPACE/scripts/apk_sig.py" "$FMGR" 2>/dev/null || true)"
+            if ! printf '%s' "$SIG" | grep -qE '^0x[0-9a-f]+ [0-9a-f]{64}$'; then
+              echo "::error::FinaSU: could not read the manager's v2/v3 signer certificate"
+              exit 1
             fi
+            FINA_SZ="${SIG%% *}"
+            FINA_HASH="${SIG##* }"
             sed -i "s/^KSU_EXPECTED_SIZE := .*/KSU_EXPECTED_SIZE := $FINA_SZ/" "$ROOT_DIR/kernel/Kbuild"
             sed -i "s/^KSU_EXPECTED_HASH := .*/KSU_EXPECTED_HASH := $FINA_HASH/" "$ROOT_DIR/kernel/Kbuild"
-            grep -q "$FINA_HASH" "$ROOT_DIR/kernel/Kbuild" \
-              && echo "[+] FinaSU: trusted manager baked ($FINA_SZ)" \
-              || echo "::warning::FinaSU: could not bake manager signature (Kbuild format changed)"
+            grep -qE "^KSU_EXPECTED_SIZE := ${FINA_SZ}\$" "$ROOT_DIR/kernel/Kbuild" && \
+              grep -qE "^KSU_EXPECTED_HASH := ${FINA_HASH}\$" "$ROOT_DIR/kernel/Kbuild" || {
+                echo "::error::FinaSU: Kbuild did not accept both manager signer values"
+                exit 1
+              }
+            echo "[+] FinaSU: trusted manager baked from $(basename "$FMGR") ($FINA_SZ)"
           fi
 
       - name: Apply SUSFS (${{ matrix.susfs_branch }}) & Regular WildKernels Feature Patches
@@ -799,7 +800,7 @@ jobs:
           esac
           [ -f "$U" ] && patch -p1 --forward --fuzz=3 < "$U" || true
           LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
-          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
+          if grep -q '\.rej$' <<< "$LEFTOVERS"; then
             echo "::warning::tolerated patches left rejects behind:"
             printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
@@ -813,7 +814,16 @@ jobs:
               git -C Baseband-guard init -q 2>/dev/null || true
               bash Baseband-guard/setup.sh || true
             else
-              curl -fLSs --retry 3 https://github.com/vc-teahouse/Baseband-guard/raw/028ff7fd509e2104596da7cc1ef8e6ce2a0c9082/setup.sh | bash || true
+              rm -rf Baseband-guard
+              git clone --filter=blob:none https://github.com/vc-teahouse/Baseband-guard.git Baseband-guard
+              git -C Baseband-guard checkout --quiet 028ff7fd509e2104596da7cc1ef8e6ce2a0c9082
+              ln -sfn ../Baseband-guard security/baseband-guard
+              grep -q 'baseband-guard/' security/Makefile || printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
+              grep -q 'security/baseband-guard/Kconfig' security/Kconfig || sed -i 's#^source "security/keys/Kconfig"#&\nsource "security/baseband-guard/Kconfig"#' security/Kconfig
+              if [ ! -f security/baseband-guard/baseband_guard.c ] || ! grep -q 'security/baseband-guard/Kconfig' security/Kconfig; then
+                echo "::error::Baseband-guard could not be wired from the pinned clone"
+                exit 1
+              fi
             fi
             find "$PATCH_DIR" -name "*bbg*.patch" -exec sh -c 'patch -p1 --forward --fuzz=3 < "$1" || true' _ {} \;
             if [ -d security/baseband-guard ]; then
@@ -946,7 +956,7 @@ jobs:
           fi
 
           LEFTOVERS="$(find . \( -name "*.rej" -o -name "*.orig" \) -print -delete)"
-          if printf '%s\n' "$LEFTOVERS" | grep -q '\.rej$'; then
+          if grep -q '\.rej$' <<< "$LEFTOVERS"; then
             echo "::warning::tolerated patches left rejects behind:"
             printf '%s\n' "$LEFTOVERS" | grep '\.rej$' | sed 's/^/  reject: /'
           fi
@@ -1187,7 +1197,7 @@ jobs:
           fi
 
           krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"
-          [ -n "$krel" ] || krel="${{ steps.sync-kernel.outputs.resolved_kver }}"
+          [ -n "$krel" ] || { echo "::error::Mosey: could not read the kernel release from $img"; exit 1; }
 
           clang_ver="$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants 2>/dev/null | head -n1 || true)"
           clang_bin="$(sed -n 's/^CLANG_PREBUILT_BIN=//p' common/build.config.common 2>/dev/null | head -n1 || true)"
@@ -1215,7 +1225,12 @@ jobs:
           printf '#define UTS_RELEASE "%s"\n' "$krel" > "$OBJ/include/generated/utsrelease.h"
 
           sv="$(find bazel-bin/common/kernel_aarch64 out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
-          if [ -n "$sv" ]; then cp "$sv" "$OBJ/Module.symvers"; else echo "::warning::Mosey: no symvers, core symbols unversioned"; fi
+          if [ -n "$sv" ]; then
+            cp "$sv" "$OBJ/Module.symvers"
+          elif grep -q '^CONFIG_MODVERSIONS=y' "$OBJ/.config"; then
+            echo "::error::Mosey: CONFIG_MODVERSIONS is enabled but Module.symvers/vmlinux.symvers is missing"
+            exit 1
+          fi
           : > "$OBJ/.module_tree_ready"
 
           "${mk[@]}" M="$SRC" KBUILD_MODPOST_WARN=1 modules
@@ -1225,7 +1240,7 @@ jobs:
           echo "[+] built wonder_mosey_wild.ko  vermagic: $vermagic"
           case "$vermagic" in
             "$krel "*) ;;
-            *) echo "::warning::Mosey: vermagic '$vermagic' does not start with $krel" ;;
+            *) echo "::error::Mosey: vermagic '$vermagic' does not start with $krel"; exit 1 ;;
           esac
 
           ENABLER="$GITHUB_WORKSPACE/mosey/enabler"
@@ -1237,12 +1252,14 @@ jobs:
             rm -f "$PKG/NOTICE-wonder.md"
             MODNAME="Mosey-enabler"
             if [ -f "$ENABLER/blobs.manifest" ]; then
-              MOSEY_SHIM_BASE="${{ vars.MOSEY_SHIM_BASE }}" bash "$GITHUB_WORKSPACE/tools/fetch-blobs.sh" "$ENABLER/blobs.manifest" "$PKG" \
-                || echo "::warning::Mosey enabler: blob fetch reported errors; the shim may be absent from the zip. Set the MOSEY_SHIM_BASE repo variable to where you host the GPLv2 shim APKs."
+              MOSEY_SHIM_BASE="${{ vars.MOSEY_SHIM_BASE }}" bash "$GITHUB_WORKSPACE/tools/fetch-blobs.sh" "$ENABLER/blobs.manifest" "$PKG" || {
+                echo "::error::Mosey enabler: required shim blobs failed checksum validation or download"
+                exit 1
+              }
               rm -f "$PKG/blobs.manifest"
             fi
             for a in system_ext/priv-app/MoseyBridgeShim/MoseyBridgeShim.apk payload/MoseyBridgeShim.apk; do
-              [ -s "$PKG/$a" ] || echo "::warning::Mosey enabler: $a missing from the zip - fetch-blobs couldn't place it (check the MOSEY_SHIM_BASE repo variable and the manifest URLs). customize.sh will flag it on-device."
+              [ -s "$PKG/$a" ] || { echo "::error::Mosey enabler: required payload is missing: $a"; exit 1; }
             done
           else
             echo "[+] No mosey/enabler in repo; shipping the minimal wonder loader module"
@@ -1551,7 +1568,8 @@ jobs:
           img=""; for i in out/dist/Image bazel-bin/common/kernel_aarch64/Image; do [ -f "$i" ] && img="$i" && break; done
           [ -n "$img" ] || img="$(find . -maxdepth 5 -type f -name Image 2>/dev/null | head -n1 || true)"
           if [ -z "$cfg" ] || [ -z "$img" ]; then echo "::warning::Re-Kernel: no .config/Image, skipping (kernel zip unaffected)"; exit 0; fi
-          krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"; [ -n "$krel" ] || krel="${{ steps.sync-kernel.outputs.resolved_kver }}"
+          krel="$(strings -n 16 "$img" | sed -n 's/^Linux version \([0-9][^ ]*\) .*/\1/p' | head -n1)"
+          [ -n "$krel" ] || { echo "::warning::Re-Kernel: could not read the kernel release; skipping"; exit 0; }
           clang_ver="$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants 2>/dev/null | head -n1 || true)"
           clang_bin="$(sed -n 's/^CLANG_PREBUILT_BIN=//p' common/build.config.common 2>/dev/null | head -n1 || true)"
           clang_bin="${clang_bin//\$\{CLANG_VERSION\}/$clang_ver}"
@@ -1567,12 +1585,21 @@ jobs:
           echo "$krel" > "$OBJ/include/config/kernel.release"
           printf '#define UTS_RELEASE "%s"\n' "$krel" > "$OBJ/include/generated/utsrelease.h"
           sv="$(find bazel-bin/common/kernel_aarch64 out -maxdepth 3 \( -name vmlinux.symvers -o -name Module.symvers \) -type f 2>/dev/null | head -n1 || true)"
-          [ -n "$sv" ] && cp "$sv" "$OBJ/Module.symvers" || echo "::warning::Re-Kernel: no symvers, core symbols unversioned"
-          if ! "${mk[@]}" M="$REK" KBUILD_MODPOST_WARN=1 modules; then echo "::warning::Re-Kernel: module build failed (vendor-hook mismatch on this KMI?); skipping, kernel zip unaffected"; exit 0; fi
+          if [ -n "$sv" ]; then
+            cp "$sv" "$OBJ/Module.symvers"
+          elif grep -q '^CONFIG_MODVERSIONS=y' "$OBJ/.config"; then
+            echo "::warning::Re-Kernel: CONFIG_MODVERSIONS requires a missing Module.symvers; skipping"
+            exit 0
+          fi
+          if ! "${mk[@]}" M="$REK" modules; then echo "::warning::Re-Kernel: module build failed (vendor-hook mismatch on this KMI?); skipping, kernel zip unaffected"; exit 0; fi
           ko="$(find "$REK" -name 'rekernel*.ko' -type f | head -n1 || true)"
           [ -n "$ko" ] || { echo "::warning::Re-Kernel: no .ko produced, skipping"; exit 0; }
           llvm-strip --strip-debug "$ko" 2>/dev/null || true
-          echo "[+] built $(basename "$ko")  vermagic: $(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
+          rek_vermagic="$(modinfo -F vermagic "$ko" 2>/dev/null || echo '?')"
+          case "$rek_vermagic" in
+            "$krel "*) echo "[+] built $(basename "$ko")  vermagic: $rek_vermagic" ;;
+            *) echo "::warning::Re-Kernel: vermagic '$rek_vermagic' does not match $krel; skipping"; exit 0 ;;
+          esac
           PKG="$GITHUB_WORKSPACE/rekernel_pkg"; rm -rf "$PKG"; mkdir -p "$PKG"
           cp -a "$LOADER/." "$PKG/"
           cp "$ko" "$PKG/rekernel-${krel}.ko"

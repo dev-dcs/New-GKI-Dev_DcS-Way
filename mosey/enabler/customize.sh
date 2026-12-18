@@ -57,10 +57,11 @@ if [ -f "$HYBRID_CONFIG" ]; then
     if grep -q '^disable_umount[[:space:]]*=' "$HYBRID_CONFIG"; then
         sed -i 's/^disable_umount[[:space:]]*=.*/disable_umount = true/' "$HYBRID_CONFIG"
     else
+        HYBRID_TMP="${HYBRID_CONFIG}.tmp.$$"
         {
-            echo ""
             echo "disable_umount = true"
-        } >> "$HYBRID_CONFIG"
+            cat "$HYBRID_CONFIG"
+        } > "$HYBRID_TMP" && mv -f "$HYBRID_TMP" "$HYBRID_CONFIG" || rm -f "$HYBRID_TMP"
     fi
     ui_print "  [✓] Hybrid Mount disable_umount=true"
 
@@ -172,7 +173,7 @@ check_file "post-mount.sh"
 
 if [ "$FILES_MISSING" -gt 0 ]; then
     ui_print ""
-    ui_print "[!] $FILES_MISSING critical file(s) missing! Install may not work."
+    abort "[!] $FILES_MISSING critical file(s) missing; installation aborted."
 fi
 # ========== HybridMount Magic Mode 说明 ==========
 # Magic Mode (Bind Mount) 行为：

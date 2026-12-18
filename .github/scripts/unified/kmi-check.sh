@@ -7,22 +7,25 @@ set -uo pipefail
 TARGET="${KTARGET:-kernel_aarch64}"
 REF="${KMI_REF_BRANCH}"
 MINE="$(find out/dist "bazel-bin/common/$TARGET" -maxdepth 2 -name vmlinux.symvers 2>/dev/null | head -n1 || true)"
-if [ -z "$MINE" ]; then
-  echo "::warning::no vmlinux.symvers in the build output - KMI not cross-checked"
+
+kmi_unavailable() {
+  if [ "${KMI_REF_EXACT}" = "true" ]; then
+    echo "::error::$1 (required for an exact-reference build)"
+    exit 1
+  fi
+  echo "::warning::$1"
   exit 0
-fi
-if [ -z "$REF" ]; then
-  echo "::warning::Google publishes no build to compare ${GKI_BRANCH} with - KMI not cross-checked"
-  exit 0
-fi
+}
+
+[ -n "$MINE" ] || kmi_unavailable "no vmlinux.symvers in the build output - KMI not cross-checked"
+[ -n "$REF" ] || kmi_unavailable "Google publishes no build to compare ${GKI_BRANCH} with - KMI not cross-checked"
 
 CI="https://ci.android.com/builds"
 BID="$(curl -fsSL --retry 3 --max-time 60 "$CI/branches/aosp_kernel-common-${REF}/status.json" \
          | python3 -c 'import json, sys; print(next(t["last_known_good_build"] for t in json.load(sys.stdin)["targets"] if t["name"] == sys.argv[1]))' "$TARGET" 2>/dev/null || true)"
 THEIRS="$RUNNER_TEMP/google.symvers"
 if [ -z "$BID" ] || ! curl -fsSL --retry 3 --max-time 300 -o "$THEIRS" "$CI/submitted/$BID/$TARGET/latest/raw/vmlinux.symvers"; then
-  echo "::warning::could not fetch Google's vmlinux.symvers for $REF - KMI not cross-checked"
-  exit 0
+  kmi_unavailable "could not fetch Google's vmlinux.symvers for $REF - KMI not cross-checked"
 fi
 
 LIST="common/gki/aarch64/symbols/${SYMBOL_LIST:-pixel}"
@@ -44,7 +47,7 @@ mine, theirs = crcs(sys.argv[1]), crcs(sys.argv[2])
 ref, bid = sys.argv[4], sys.argv[5]
 if len(mine) < 1000 or len(theirs) < 1000:
     print(f"::warning::symbol lists look wrong (ours {len(mine)}, Google's {len(theirs)}) - KMI not cross-checked")
-    sys.exit(0)
+    sys.exit(4)
 try:
     with open(sys.argv[3]) as f:
         pixel = {l.strip() for l in f if l.strip() and not l.lstrip().startswith(("[", "#"))}
@@ -73,5 +76,5 @@ if [ "$rc" -eq 3 ]; then
   fi
   echo "::warning::KMI differs: $MSG. Tip build against a near reference, so it may be version noise - boot-test before trusting it."
 elif [ "$rc" -ne 0 ]; then
-  echo "::warning::KMI comparison did not run to the end (rc=$rc)"
+  kmi_unavailable "KMI comparison did not run to the end (rc=$rc)"
 fi
