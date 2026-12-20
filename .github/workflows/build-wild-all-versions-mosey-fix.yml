@@ -766,8 +766,15 @@ jobs:
 
             echo "[+] Applying $(basename "$SUSFS_PATCH")"
             if ! patch -p1 --forward --dry-run < "$SUSFS_PATCH" >/dev/null; then
-              echo "::error::$(basename "$SUSFS_PATCH") does not fit this tree (${{ matrix.gki_branch }}, sublevel $SUBLEVEL) - build the LTS tip or pin susfs_ref"
-              exit 1
+              FITTED="$RUNNER_TEMP/fitted-$(basename "$SUSFS_PATCH")"
+              if python3 "$GITHUB_WORKSPACE/scripts/susfs_compat.py" "$SUSFS_PATCH" . "$FITTED" \
+                && patch -p1 --forward --dry-run < "$FITTED" >/dev/null; then
+                echo "::warning::$(basename "$SUSFS_PATCH"): older base, only missing vendor-hook include context was dropped (listed above); applying the fitted copy"
+                SUSFS_PATCH="$FITTED"
+              else
+                echo "::error::$(basename "$SUSFS_PATCH") does not fit this tree (${{ matrix.gki_branch }}, sublevel $SUBLEVEL) - build the LTS tip or pin susfs_ref"
+                exit 1
+              fi
             fi
             patch -p1 --forward < "$SUSFS_PATCH"
 
