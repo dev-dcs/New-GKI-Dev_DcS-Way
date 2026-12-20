@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Print KernelSU's expected certificate size and SHA-256 for an APK signer."""
+"""Print KernelSU's expected certificate size and SHA-256 for an APK signer.
+
+With --manager it also applies the kernel's manager rule: the signing block may
+hold exactly one v2 scheme entry plus verity padding and nothing else, or the
+throne tracker never crowns the app.
+"""
 
 import hashlib
 import struct
@@ -9,6 +14,7 @@ from pathlib import Path
 APK_SIG_MAGIC = b"APK Sig Block 42"
 V2_SCHEME_ID = 0x7109871A
 V3_SCHEME_ID = 0xF05368C0
+VERITY_PADDING_ID = 0x42726577
 
 
 def uint32(data, offset):
@@ -45,7 +51,7 @@ def signer_certificate(value):
     return certificate
 
 
-def signing_certificate(data):
+def signing_block_pairs(data):
     eocd = data.rfind(b"PK\x05\x06")
     if eocd < 0 or eocd + 20 > len(data):
         raise ValueError("ZIP end record not found")
@@ -66,28 +72,50 @@ def signing_certificate(data):
     if uint64(data, block_start) != block_size:
         raise ValueError("APK signing block header and footer sizes differ")
 
+    pairs = []
     offset = pair_offset
     while offset < pairs_end:
         pair_size = uint64(data, offset)
         offset += 8
         if pair_size < 4 or offset + pair_size > pairs_end:
             raise ValueError("invalid APK signing block pair")
-        pair_id = uint32(data, offset)
-        value = data[offset + 4:offset + pair_size]
+        pairs.append((uint32(data, offset), data[offset + 4:offset + pair_size]))
         offset += pair_size
+    return pairs
+
+
+def signing_certificate(data):
+    for pair_id, value in signing_block_pairs(data):
         if pair_id in (V2_SCHEME_ID, V3_SCHEME_ID):
             return signer_certificate(value)
     raise ValueError("APK has no v2/v3 signature scheme")
 
 
-def main(path):
+def manager_block_problems(data):
+    ids = [pair_id for pair_id, _ in signing_block_pairs(data)]
+    problems = [f"block 0x{i:08x} is not v2 or verity padding" for i in ids
+                if i not in (V2_SCHEME_ID, VERITY_PADDING_ID)]
+    if ids.count(V2_SCHEME_ID) != 1:
+        problems.append(f"{ids.count(V2_SCHEME_ID)} v2 scheme blocks, the kernel wants exactly 1")
+    return problems
+
+
+def main(path, manager=False):
     try:
-        cert = signing_certificate(Path(path).read_bytes())
+        data = Path(path).read_bytes()
+        cert = signing_certificate(data)
+        problems = manager_block_problems(data) if manager else []
     except (OSError, ValueError, struct.error):
         return 1
     print(f"0x{len(cert):04x} {hashlib.sha256(cert).hexdigest()}")
-    return 0
+    for problem in problems:
+        print(f"kernel rejects this manager: {problem}", file=sys.stderr)
+    return 3 if problems else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]) if len(sys.argv) == 2 else 2)
+    args = sys.argv[1:]
+    manager = args[:1] == ["--manager"]
+    if manager:
+        args = args[1:]
+    sys.exit(main(args[0], manager) if len(args) == 1 else 2)

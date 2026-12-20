@@ -534,6 +534,28 @@ jobs:
             exit 1
           fi
           [ -n "$SIGNED" ] || echo "::warning::apksigner printed no certificate digest; the keystore itself matches the kernel's trusted key"
+          BLOCKS="$(python3 -I - "$APK" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], "rb").read()
+          e = d.rfind(b"PK\x05\x06")
+          cd = struct.unpack_from("<I", d, e + 16)[0]
+          if d[cd - 16:cd] != b"APK Sig Block 42":
+              sys.exit("no APK signing block")
+          p = cd - struct.unpack_from("<Q", d, cd - 24)[0]
+          ids = []
+          while p < cd - 24:
+              n = struct.unpack_from("<Q", d, p)[0]
+              ids.append(struct.unpack_from("<I", d, p + 8)[0])
+              p += 8 + n
+          print(" ".join(f"0x{i:08x}" for i in ids))
+          PY
+          )" || { echo "::error::could not read the APK signing block"; exit 1; }
+          V2_COUNT="$(tr ' ' '\n' <<< "$BLOCKS" | grep -c '^0x7109871a$' || true)"
+          EXTRA="$(tr ' ' '\n' <<< "$BLOCKS" | grep -v -e '^0x7109871a$' -e '^0x42726577$' | tr '\n' ' ' || true)"
+          if [ "$V2_COUNT" != 1 ] || [ -n "${EXTRA// /}" ]; then
+            echo "::error::the kernel would never crown this APK: signing block holds [$BLOCKS], it accepts one v2 block (0x7109871a) plus padding only (extra: $EXTRA)"
+            exit 1
+          fi
           cp "$APK" "$GITHUB_WORKSPACE/app_out/FullHouse-${FH_VERSION_NAME}.apk"
           echo "[+] FullHouse ${FH_VERSION_NAME} signed with the kernel's trusted key"
           echo "signed=true" >> "$GITHUB_OUTPUT"
