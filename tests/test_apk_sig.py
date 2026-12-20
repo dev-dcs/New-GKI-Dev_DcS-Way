@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/apk_sig.py"
@@ -91,6 +92,16 @@ class ApkSignatureTests(unittest.TestCase):
             "block 0xf05368c0 is not v2 or verity padding",
             apk_sig.manager_block_problems(SHIM.read_bytes()),
         )
+
+    def test_manager_rule_refuses_a_certificate_longer_than_the_kernel_reads(self):
+        v2_only = rebuild_signing_block(SHIM.read_bytes(), lambda i: i != apk_sig.V3_SCHEME_ID)
+        with mock.patch.object(apk_sig, "KERNEL_CERT_MAX", 0x030A):
+            self.assertEqual(
+                apk_sig.manager_block_problems(v2_only),
+                ["certificate is 779 bytes, the kernel reads at most 778"],
+            )
+        with mock.patch.object(apk_sig, "KERNEL_CERT_MAX", 0x030B):
+            self.assertEqual(apk_sig.manager_block_problems(v2_only), [])
 
     def test_manager_rule_wants_exactly_one_v2_block(self):
         no_v2 = rebuild_signing_block(SHIM.read_bytes(), lambda i: i == apk_sig.VERITY_PADDING_ID)

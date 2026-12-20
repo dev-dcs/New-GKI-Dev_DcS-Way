@@ -2,8 +2,9 @@
 """Print KernelSU's expected certificate size and SHA-256 for an APK signer.
 
 With --manager it also applies the kernel's manager rule: the signing block may
-hold exactly one v2 scheme entry plus verity padding and nothing else, or the
-throne tracker never crowns the app.
+hold exactly one v2 scheme entry plus verity padding and nothing else, and the
+signer certificate has to fit the kernel's read limit, or the throne tracker
+never crowns the app.
 """
 
 import hashlib
@@ -15,6 +16,7 @@ APK_SIG_MAGIC = b"APK Sig Block 42"
 V2_SCHEME_ID = 0x7109871A
 V3_SCHEME_ID = 0xF05368C0
 VERITY_PADDING_ID = 0x42726577
+KERNEL_CERT_MAX = 2048
 
 
 def uint32(data, offset):
@@ -97,6 +99,10 @@ def manager_block_problems(data):
                 if i not in (V2_SCHEME_ID, VERITY_PADDING_ID)]
     if ids.count(V2_SCHEME_ID) != 1:
         problems.append(f"{ids.count(V2_SCHEME_ID)} v2 scheme blocks, the kernel wants exactly 1")
+    else:
+        size = len(signer_certificate(next(v for i, v in signing_block_pairs(data) if i == V2_SCHEME_ID)))
+        if size > KERNEL_CERT_MAX:
+            problems.append(f"certificate is {size} bytes, the kernel reads at most {KERNEL_CERT_MAX}")
     return problems
 
 
