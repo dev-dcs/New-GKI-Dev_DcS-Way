@@ -1236,7 +1236,6 @@ jobs:
           if [ "${{ inputs.enable_wifi_adapters }}" = "true" ]; then
             set_kconfig CONFIG_WLAN y
             set_kconfig CONFIG_CFG80211 m
-            set_kconfig CONFIG_CFG80211_WEXT y
             set_kconfig CONFIG_MAC80211 m
             set_kconfig CONFIG_WLAN_VENDOR_REALTEK y
             set_kconfig CONFIG_RTL8187 m
@@ -1263,7 +1262,7 @@ jobs:
             set_kconfig CONFIG_MT76x2U m
             set_kconfig CONFIG_WLAN_VENDOR_ZYDAS y
             set_kconfig CONFIG_ZD1211RW m
-            echo "[+] External USB Wi-Fi + monitor mode as modules (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on cfg80211/mac80211 - GKI keeps cfg80211 modular, so they build as .ko and are declared in the GKI module list by the next step. KMI-safe (append-only). Collected into the wifi-modules artifact; load with the bundled script."
+            echo "[+] External USB Wi-Fi + monitor mode as modules (rtl8xxxu/rtl8187, rt2800usb RT30xx-RT55xx, ath9k_htc/carl9170, mt7601u/mt76x2u, zd1211rw) on cfg80211/mac80211 without CFG80211_WEXT (it adds a field to struct wiphy and breaks the Pixel Wi-Fi driver ABI) - GKI keeps cfg80211 modular, so they build as .ko and are declared in the GKI module list by the next step. KMI-safe (append-only). Collected into the wifi-modules artifact; load with the bundled script."
           fi
 
           set_kconfig CONFIG_WIREGUARD y
