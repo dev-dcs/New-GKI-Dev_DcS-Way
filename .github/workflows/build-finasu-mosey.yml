@@ -1564,7 +1564,7 @@ jobs:
           fi
 
           mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
-              LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ -j"$(nproc)")
+              LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "HOSTCFLAGS=-O2 -Wno-error=discarded-qualifiers" -j"$(nproc)")
           "${mk[@]}" olddefconfig
           "${mk[@]}" modules_prepare
           echo "$krel" > "$OBJ/include/config/kernel.release"
@@ -1989,7 +1989,7 @@ jobs:
           if [ -f common/scripts/config ]; then
             common/scripts/config --file "$OBJ/.config" --disable RUST --disable TRIM_UNUSED_KSYMS || true
           fi
-          mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ -j"$(nproc)")
+          mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "HOSTCFLAGS=-O2 -Wno-error=discarded-qualifiers" -j"$(nproc)")
           "${mk[@]}" olddefconfig || { echo "::warning::Re-Kernel: olddefconfig failed, skipping"; exit 0; }
           "${mk[@]}" modules_prepare || { echo "::warning::Re-Kernel: modules_prepare failed, skipping"; exit 0; }
           echo "$krel" > "$OBJ/include/config/kernel.release"

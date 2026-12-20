@@ -1171,7 +1171,7 @@ jobs:
           [ -f common/scripts/config ] && common/scripts/config --file "$OBJ/.config" --disable RUST || true
 
           mk=(make -C common O="$OBJ" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
-              LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ -j"$(nproc)")
+              LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "HOSTCFLAGS=-O2 -Wno-error=discarded-qualifiers" -j"$(nproc)")
           "${mk[@]}" olddefconfig
           "${mk[@]}" modules_prepare
           echo "$krel" > "$OBJ/include/config/kernel.release"
