@@ -37,4 +37,9 @@ for pair in bbg:BBG nv:NV_WRITE_GUARD ntsync:NTSYNC net:TCP_CONG_BBR nlmon:NLMON
     feature_rc=1
   fi
 done
+if has hardening; then
+  python3 "$GITHUB_WORKSPACE/scripts/hardening_config.py" verify --config "$cfg" \
+    --manifest "$GITHUB_WORKSPACE/hardening-manifest.json" \
+    --report "$GITHUB_WORKSPACE/hardening-report.txt" || feature_rc=1
+fi
 exit "$feature_rc"

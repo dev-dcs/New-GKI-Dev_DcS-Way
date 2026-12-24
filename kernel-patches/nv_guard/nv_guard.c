@@ -17,7 +17,13 @@
  * the raw partition (Baseband-guard covers the block node for that).
  *
  * Off unless CONFIG_NV_WRITE_GUARD=y and 'nv_guard' is in the active LSM list.
- * Knobs: /sys/module/nv_guard/parameters/{enforce,unlocked,names}.
+ * Knobs: /sys/module/nv_guard/parameters/{enforce,unlocked,names,locked}.
+ *
+ * 'locked' is a one-way latch: writing 1 arms the guard (enforce=1,
+ * unlocked=0) and refuses any further change to the knobs until reboot, so a
+ * root process that is abused later cannot stand the guard down. It is off
+ * unless something sets it; nv_guard.locked=1 on the command line sets it
+ * from boot.
  *
  * @Dev_DcS
  */
@@ -25,6 +31,7 @@
 #include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/kstrtox.h>
 #include <linux/lsm_hooks.h>
 #include <linux/moduleparam.h>
 #include <linux/printk.h>
@@ -38,8 +45,65 @@ struct mnt_idmap;
 
 static int nvg_enforce = 1;
 static bool nvg_unlocked;
+static bool nvg_locked;
 static DEFINE_SPINLOCK(nvg_names_lock);
 static char nvg_names[256] = "nv_protected.bin";
+
+/*
+ * Every setter below runs under the kernel's param lock (sysfs store and
+ * boot-time parsing both take it), so the latch and the knobs it freezes
+ * cannot race each other.
+ */
+static int nvg_enforce_set(const char *val, const struct kernel_param *kp)
+{
+	if (READ_ONCE(nvg_locked))
+		return -EPERM;
+	return param_set_int(val, kp);
+}
+
+static const struct kernel_param_ops nvg_enforce_ops = {
+	.set = nvg_enforce_set,
+	.get = param_get_int,
+};
+
+static int nvg_unlocked_set(const char *val, const struct kernel_param *kp)
+{
+	if (READ_ONCE(nvg_locked))
+		return -EPERM;
+	return param_set_bool(val, kp);
+}
+
+static const struct kernel_param_ops nvg_unlocked_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = nvg_unlocked_set,
+	.get = param_get_bool,
+};
+
+static int nvg_locked_set(const char *val, const struct kernel_param *kp)
+{
+	bool want;
+	int ret;
+
+	ret = kstrtobool(val ?: "1", &want);
+	if (ret)
+		return ret;
+	if (READ_ONCE(nvg_locked))
+		return want ? 0 : -EPERM;
+	if (!want)
+		return 0;
+
+	WRITE_ONCE(nvg_enforce, 1);
+	WRITE_ONCE(nvg_unlocked, false);
+	WRITE_ONCE(nvg_locked, true);
+	pr_info("nv_guard: locked until reboot\n");
+	return 0;
+}
+
+static const struct kernel_param_ops nvg_locked_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = nvg_locked_set,
+	.get = param_get_bool,
+};
 
 static int nvg_names_set(const char *val, const struct kernel_param *kp)
 {
@@ -48,6 +112,8 @@ static int nvg_names_set(const char *val, const struct kernel_param *kp)
 
 	if (!val)
 		return -EINVAL;
+	if (READ_ONCE(nvg_locked))
+		return -EPERM;
 	if (strscpy(tmp, val, sizeof(tmp)) < 0)
 		return -ENOSPC;
 
@@ -73,12 +139,14 @@ static const struct kernel_param_ops nvg_names_ops = {
 	.get = nvg_names_get,
 };
 
-module_param_named(enforce, nvg_enforce, int, 0644);
+module_param_cb(enforce, &nvg_enforce_ops, &nvg_enforce, 0644);
 MODULE_PARM_DESC(enforce, "1 = guard the protected NV blob, 0 = stand down");
-module_param_named(unlocked, nvg_unlocked, bool, 0644);
+module_param_cb(unlocked, &nvg_unlocked_ops, &nvg_unlocked, 0644);
 MODULE_PARM_DESC(unlocked, "1 = temporarily allow writes (for a real recalibration)");
 module_param_cb(names, &nvg_names_ops, NULL, 0644);
 MODULE_PARM_DESC(names, "comma-separated basenames to protect (default nv_protected.bin)");
+module_param_cb(locked, &nvg_locked_ops, &nvg_locked, 0644);
+MODULE_PARM_DESC(locked, "write 1 to arm the guard and freeze every knob until reboot");
 
 static bool nvg_match(const char *base)
 {
@@ -247,8 +315,9 @@ static int __init nvg_init(void)
 #else
 	security_add_hooks(nvg_hooks, ARRAY_SIZE(nvg_hooks), "nv_guard");
 #endif
-	pr_info("nv_guard: watching [%s] (enforce=%d unlocked=%d)\n",
-		nvg_names, READ_ONCE(nvg_enforce), READ_ONCE(nvg_unlocked));
+	pr_info("nv_guard: watching [%s] (enforce=%d unlocked=%d locked=%d)\n",
+		nvg_names, READ_ONCE(nvg_enforce), READ_ONCE(nvg_unlocked),
+		READ_ONCE(nvg_locked));
 	return 0;
 }
 

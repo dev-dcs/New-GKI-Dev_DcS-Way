@@ -1,0 +1,27 @@
+# @Dev_DcS - extra kernel hardening (boot parameter side).
+#
+# Read by scripts/hardening_config.py and added to CONFIG_CMDLINE, the command
+# line GKI builds into the image and puts in front of what the bootloader
+# passes. Nothing here touches the boot image header or the bootloader.
+#
+#   <parameter> | <file glob>:<text that file must contain> | <CONFIG it needs, optional>
+#
+# A parameter is skipped on a tree whose source has no handler for it.
+
+[hardening]
+# Randomize the page allocator free lists. GKI builds the code in; it stays
+# idle without this parameter.
+page_alloc.shuffle=1 | mm/shuffle.c:module_param_cb(shuffle | CONFIG_SHUFFLE_PAGE_ALLOCATOR
+
+[hardened_cmdline]
+# Opt-in. Zero memory when it is freed: shorter use-after-free and data-lifetime
+# windows, a few percent slower on allocation-heavy work. Set as a parameter
+# because CONFIG_INIT_ON_FREE_DEFAULT_ON changes the type of the exported
+# init_on_free key, which Pixel vendor modules import.
+init_on_free=1 | mm/*.c:early_param("init_on_free"
+
+# Opt-in. /proc/<pid>/mem writes through read-only mappings only for a process
+# that is ptrace-attached to the target. Frida, gdb and ptrace-based Zygisk
+# loaders keep working; a tool that patches another process through
+# /proc/<pid>/mem without attaching does not.
+proc_mem.force_override=ptrace | fs/proc/base.c:early_param("proc_mem.force_override"

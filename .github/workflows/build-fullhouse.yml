@@ -1077,19 +1077,13 @@ jobs:
             exit 1
           fi
 
-          echo "[+] Applying @Dev_DcS kernel hardening config..."
-          DEF="arch/arm64/configs/gki_defconfig"
-          grep -q '^CONFIG_ZERO_CALL_USED_REGS=y'   "$DEF" || echo 'CONFIG_ZERO_CALL_USED_REGS=y'   >> "$DEF"
-          grep -q '^CONFIG_SECURITY_DMESG_RESTRICT=y' "$DEF" || echo 'CONFIG_SECURITY_DMESG_RESTRICT=y' >> "$DEF"
-          case "${{ matrix.kernel_version }}" in
-            android15-6.6|android16-6.12)
-              grep -q '^CONFIG_LIST_HARDENED=y' "$DEF" || echo 'CONFIG_LIST_HARDENED=y' >> "$DEF"
-              ;;
-            *)
-              echo "[i] LIST_HARDENED skipped on ${{ matrix.kernel_version }} (6.6+ only)"
-              ;;
-          esac
-          echo "[+] hardening config appended"
+          echo "[+] Applying @Dev_DcS kernel hardening (config + built-in boot parameters)..."
+          HARD_OPTIN=()
+          if [ "${{ vars.HARDENED_CMDLINE }}" = "true" ]; then
+            HARD_OPTIN=(--optin hardened_cmdline)
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/hardening_config.py" apply --kernel . \
+            --manifest "$GITHUB_WORKSPACE/hardening-manifest.json" "${HARD_OPTIN[@]}"
 
           echo "[+] Applying TracerPid leak fix (hide_tracerpid)..."
           TPP="$GITHUB_WORKSPACE/kernel-patches/hardening/0001-proc-hide-tracerpid.patch"
@@ -1659,6 +1653,16 @@ jobs:
           fi
           echo "[+] netfilter verified: NFQUEUE, conntrack and connmark are built in"
 
+      - name: Verify the kernel hardening made it into the build
+        shell: bash
+        run: |
+          cd kernel_workspace
+          cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify the hardening"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/scripts/hardening_config.py" verify --config "$cfg" \
+            --manifest "$GITHUB_WORKSPACE/hardening-manifest.json" \
+            --report "$GITHUB_WORKSPACE/hardening-report.txt"
+
       - name: Build & Package Mosey wonder KSU Module (out-of-tree `.ko`)
         id: mosey
 
@@ -1954,6 +1958,7 @@ jobs:
           Root folder (FH_ROOT): ${{ inputs.fh_root }}
           Mount: Hybrid Mount inside ksud (kernel VFS $(cat kernel_workspace/hybridmount_ref.txt 2>/dev/null || echo ?), CONFIG_HYBRIDMOUNT $(cfg_state HYBRIDMOUNT))
           Partition Guards: Baseband-guard $(cfg_state BBG), nv_guard $(cfg_state NV_WRITE_GUARD)
+          $(cat "$GITHUB_WORKSPACE/hardening-report.txt" 2>/dev/null || echo "Kernel hardening: not verified")
           Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
           Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
           NTSync (/dev/ntsync): $(cfg_state NTSYNC)
@@ -2139,6 +2144,8 @@ jobs:
           B="$GITHUB_WORKSPACE/bundle"; rm -rf "$B"; mkdir -p "$B"
           (cd AnyKernel3 && zip -qr9 "$B/$TAG-Mosey-AnyKernel3.zip" .)
           for z in *-Mosey-enabler.zip *-Mosey-wonder.zip Re-Kernel-*-DevDcS.zip; do if [ -f "$z" ]; then cp -f "$z" "$B/"; fi; done
+          bash "$GITHUB_WORKSPACE/kernel-patches/hardening/make-module.sh" "$B/Hardening/DevDcS-Hardening-Sysctl.zip" \
+            || { rm -rf "$B/Hardening"; echo "::warning::the hardening sysctl module was not packaged"; }
           for a in managers/*.apk; do if [ -f "$a" ]; then cp -f "$a" "$B/$(basename "$a")"; fi; done
           [ -f BuildInfo.txt ] && cp -f BuildInfo.txt "$B/$TAG-BuildInfo.txt" || true
           for d in mosey_out:Mosey-companion kpm_out:KPM house_chips:house-chips wifi_modules:wifi_modules; do
@@ -2155,6 +2162,7 @@ jobs:
             [ -d "$B/KPM" ] && echo "KPM/  KPatch runtime + vendored .kpm" || true
             [ -d "$B/Hybrid" ] && echo "Hybrid/  metamodule zip(s)" || true
             [ -d "$B/wifi_modules" ] && echo "wifi_modules/  USB Wi-Fi .ko + firmware + load-wifi.sh" || true
+            [ -d "$B/Hardening" ] && echo "Hardening/  runtime sysctl root module, install from the manager; BuildInfo lists what the kernel itself carries" || true
             [ -d "$B/Mosey-companion" ] && echo "Mosey-companion/  companion files" || true
             echo "$TAG-BuildInfo.txt  what went into this build"
           } > "$B/README.txt"

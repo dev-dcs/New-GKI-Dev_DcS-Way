@@ -227,19 +227,16 @@ if has usb; then
 fi
 
 if has hardening; then
-  echo "[+] Applying @Dev_DcS kernel hardening config..."
-  DEF="arch/arm64/configs/gki_defconfig"
-  grep -q '^CONFIG_ZERO_CALL_USED_REGS=y'   "$DEF" || echo 'CONFIG_ZERO_CALL_USED_REGS=y'   >> "$DEF"
-  grep -q '^CONFIG_SECURITY_DMESG_RESTRICT=y' "$DEF" || echo 'CONFIG_SECURITY_DMESG_RESTRICT=y' >> "$DEF"
-  case "${KERNEL_VERSION}" in
-    android15-6.6|android16-6.12)
-      grep -q '^CONFIG_LIST_HARDENED=y' "$DEF" || echo 'CONFIG_LIST_HARDENED=y' >> "$DEF"
-      ;;
-    *)
-      echo "[i] LIST_HARDENED skipped on ${KERNEL_VERSION} (6.6+ only)"
-      ;;
-  esac
-  echo "[+] hardening config appended"
+  echo "[+] Applying @Dev_DcS kernel hardening (config + built-in boot parameters)..."
+  HARD_OPTIN=()
+  if has hardened_cmdline; then
+    HARD_OPTIN=(--optin hardened_cmdline)
+  fi
+  python3 "$GITHUB_WORKSPACE/scripts/hardening_config.py" apply --kernel . \
+    --manifest "$GITHUB_WORKSPACE/hardening-manifest.json" "${HARD_OPTIN[@]}"
+elif has hardened_cmdline; then
+  echo "::error::hardened_cmdline adds to the hardening feature - keep 'hardening' in the list"
+  exit 1
 fi
 
 if has tracerpid; then

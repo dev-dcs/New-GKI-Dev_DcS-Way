@@ -1,0 +1,6 @@
+id=devdcs_hardening
+name=DevDcS kernel hardening sysctls
+version=v1.1
+versionCode=11
+author=@Dev_DcS
+description=Applies 99-devdcs-hardening.conf at post-fs-data: link and FIFO protection, no suid core dumps, pointer and log restriction, BPF JIT hardening, TIOCSTI lock. Edit the .conf in the module folder to change it; last-run.log shows what was set. Switches itself off if a boot with it never finishes.

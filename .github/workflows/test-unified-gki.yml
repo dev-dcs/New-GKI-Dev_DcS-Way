@@ -59,7 +59,7 @@ on:
           - All-APatch
         default: FinaSU
       features:
-        description: "Comma list. 'default' = susfs,bbg,nv,usb,hardening,tracerpid,prochide,hide_shell_su,net,ntsync,bpf,droidspaces,perf,mosey,nlmon,kpm,cache. Extras: cgroup,bootspoof,rekernel,integrity,mismatch,prepatch. Drop one with a minus, e.g. 'default,-mosey,rekernel'."
+        description: "Comma list. 'default' = susfs,bbg,nv,usb,hardening,tracerpid,prochide,hide_shell_su,net,ntsync,bpf,droidspaces,perf,mosey,nlmon,kpm,cache. Extras: cgroup,bootspoof,rekernel,integrity,mismatch,prepatch,hardened_cmdline (init_on_free + ptrace-only /proc/pid/mem writes). Drop one with a minus, e.g. 'default,-mosey,rekernel'."
         type: string
         default: "default"
       kernel_name:
@@ -256,6 +256,17 @@ jobs:
         with:
           name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-BuildInfo"
           path: BuildInfo.txt
+
+      - name: Package the hardening sysctl module
+        if: ${{ contains(matrix.features, ',hardening,') }}
+        run: bash kernel-patches/hardening/make-module.sh "$GITHUB_WORKSPACE/DevDcS-Hardening-Sysctl.zip"
+
+      - name: Upload hardening sysctl module
+        if: ${{ contains(matrix.features, ',hardening,') && hashFiles('DevDcS-Hardening-Sysctl.zip') != '' }}
+        uses: ./.github/actions/upload-flat
+        with:
+          name: "${{ steps.sync-kernel.outputs.resolved_kver }}-${{ matrix.kernel_version }}-${{ matrix.root_variant }}-Hardening-Sysctl"
+          path: DevDcS-Hardening-Sysctl.zip
 
       - name: Fetch manager APK, KPM runtime and metamodule
         run: bash .github/scripts/unified/companions.sh

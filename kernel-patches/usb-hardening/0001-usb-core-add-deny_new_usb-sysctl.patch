@@ -6,6 +6,9 @@ already attached keep working. Flipping it needs CAP_SYS_ADMIN and it
 defaults to 0, so a kernel without a userspace controller behaves like
 stock. Driven by the DaddyUSB root module.
 
+Writing 2 denies like 1 and latches: no further write is accepted until
+reboot, so a root process that is abused later cannot switch USB back on.
+
 A file-scope int plus a register_sysctl() at hub init - no exported symbol,
 signature or module-visible struct change, so the GKI KMI is untouched and
 stock vendor modules still load. usbcore is built into vmlinux, so the knob
@@ -20,11 +23,12 @@ diff --git a/drivers/usb/core/hub.c b/drivers/usb/core/hub.c
 index 090b3a7..d6081b1 100644
 --- a/drivers/usb/core/hub.c
 +++ b/drivers/usb/core/hub.c
-@@ -40,6 +40,50 @@
+@@ -40,6 +40,62 @@
  #include "phy.h"
  #include "otg_productlist.h"
  
 +#include <linux/capability.h>
++#include <linux/mutex.h>
 +#include <linux/sysctl.h>
 +#include <linux/version.h>
 +
@@ -34,10 +38,13 @@ index 090b3a7..d6081b1 100644
 + * point on; devices that are already attached keep working. The knob
 + * lives at /proc/sys/kernel/deny_new_usb and only CAP_SYS_ADMIN may flip
 + * it. It defaults to 0, so an untouched system behaves exactly as before.
++ * Writing 2 denies like 1 and is a one-way latch: the value cannot be
++ * changed again until reboot, not even by root.
 + * Inspired by GrapheneOS' deny_new_usb (GPL-2.0).
 + *   -- @Dev_DcS
 + */
 +static int deny_new_usb __read_mostly;
++static DEFINE_MUTEX(deny_new_usb_lock);
 +
 +/* 6.11 made the handler's table argument const */
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
@@ -47,10 +54,18 @@ index 090b3a7..d6081b1 100644
 +#endif
 +		void *buffer, size_t *lenp, loff_t *ppos)
 +{
++	int ret;
++
 +	if (write && !capable(CAP_SYS_ADMIN))
 +		return -EPERM;
 +
-+	return proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	mutex_lock(&deny_new_usb_lock);
++	if (write && deny_new_usb == 2)
++		ret = -EPERM;
++	else
++		ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	mutex_unlock(&deny_new_usb_lock);
++	return ret;
 +}
 +
 +static struct ctl_table usb_core_sysctls[] = {
@@ -61,7 +76,7 @@ index 090b3a7..d6081b1 100644
 +		.mode		= 0644,
 +		.proc_handler	= proc_deny_new_usb,
 +		.extra1		= SYSCTL_ZERO,
-+		.extra2		= SYSCTL_ONE,
++		.extra2		= SYSCTL_TWO,
 +	},
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
 +	{ }	/* older trees still walk to an empty entry */
@@ -71,7 +86,7 @@ index 090b3a7..d6081b1 100644
  #define USB_VENDOR_GENESYS_LOGIC		0x05e3
  #define USB_VENDOR_SMSC				0x0424
  #define USB_PRODUCT_USB5534B			0x5534
-@@ -5445,6 +5489,13 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
+@@ -5445,6 +5501,13 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
  			goto done;
  		return;
  	}
@@ -85,7 +100,7 @@ index 090b3a7..d6081b1 100644
  	if (hub_is_superspeed(hub->hdev))
  		unit_load = 150;
  	else
-@@ -6076,8 +6127,10 @@ int usb_hub_init(void)
+@@ -6076,8 +6139,10 @@ int usb_hub_init(void)
  	 * over to the companion full-speed controller.
  	 */
  	hub_wq = alloc_workqueue("usb_hub_wq", WQ_FREEZABLE, 0);

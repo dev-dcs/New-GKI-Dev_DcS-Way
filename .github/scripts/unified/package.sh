@@ -100,6 +100,7 @@ SUSFS: ${SUSFS_STATE} (${SUSFS_BRANCH})
 Blocked modules: ${BLOCK_LIST:-none}
 Metamodule: ${METAMODULE}
 Partition Guards: Baseband-guard $(cfg_state BBG), nv_guard $(cfg_state NV_WRITE_GUARD)
+$(cat "$GITHUB_WORKSPACE/hardening-report.txt" 2>/dev/null || echo "Kernel hardening: off")
 Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
 Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
 NTSync (/dev/ntsync): $(cfg_state NTSYNC)

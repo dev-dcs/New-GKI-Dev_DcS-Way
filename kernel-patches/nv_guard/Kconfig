@@ -13,6 +13,8 @@ config NV_WRITE_GUARD
 	  so the modem can still regenerate it after a wipe. Default-off; even
 	  when built in it only enforces once 'nv_guard' is in the active LSM
 	  list (CONFIG_LSM / lsm= bootarg). Runtime knobs are under
-	  /sys/module/nv_guard/parameters (enforce, unlocked, names).
+	  /sys/module/nv_guard/parameters (enforce, unlocked, names, locked).
+	  Writing 1 to 'locked' arms the guard and freezes the knobs until
+	  reboot.
 
 	  If unsure, say N.

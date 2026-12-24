@@ -24,7 +24,7 @@ roots = ROOT_GROUPS.get(req_root, [req_root])
 
 DEFAULT_FEATURES = ["susfs", "bbg", "nv", "usb", "hardening", "tracerpid", "prochide", "hide_shell_su", "net",
                     "ntsync", "bpf", "droidspaces", "perf", "mosey", "nlmon", "kpm", "cache"]
-OPTIONAL_FEATURES = ["cgroup", "bootspoof", "rekernel", "integrity", "mismatch", "prepatch"]
+OPTIONAL_FEATURES = ["cgroup", "bootspoof", "rekernel", "integrity", "mismatch", "prepatch", "hardened_cmdline"]
 
 def parse_features(text):
     picked = []

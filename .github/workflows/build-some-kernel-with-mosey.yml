@@ -1045,19 +1045,13 @@ jobs:
           # module (DaddyUSB), not baked here. olddefconfig drops any symbol a
           # given tree lacks, so this never fails the build.
           if true; then
-            echo "[+] Applying @Dev_DcS kernel hardening config..."
-            DEF="arch/arm64/configs/gki_defconfig"
-            grep -q '^CONFIG_ZERO_CALL_USED_REGS=y'   "$DEF" || echo 'CONFIG_ZERO_CALL_USED_REGS=y'   >> "$DEF"
-            grep -q '^CONFIG_SECURITY_DMESG_RESTRICT=y' "$DEF" || echo 'CONFIG_SECURITY_DMESG_RESTRICT=y' >> "$DEF"
-            case "${{ matrix.kernel_version }}" in
-              android15-6.6|android16-6.12)
-                grep -q '^CONFIG_LIST_HARDENED=y' "$DEF" || echo 'CONFIG_LIST_HARDENED=y' >> "$DEF"
-                ;;
-              *)
-                echo "[i] LIST_HARDENED skipped on ${{ matrix.kernel_version }} (6.6+ only)"
-                ;;
-            esac
-            echo "[+] hardening config appended"
+            echo "[+] Applying @Dev_DcS kernel hardening (config + built-in boot parameters)..."
+            HARD_OPTIN=()
+            if [ "${{ vars.HARDENED_CMDLINE }}" = "true" ]; then
+              HARD_OPTIN=(--optin hardened_cmdline)
+            fi
+            python3 "$GITHUB_WORKSPACE/scripts/hardening_config.py" apply --kernel . \
+              --manifest "$GITHUB_WORKSPACE/hardening-manifest.json" "${HARD_OPTIN[@]}"
           fi
 
           # 2b-ptrace. TracerPid leak fix - always on, default 0. Adds
@@ -1619,6 +1613,16 @@ jobs:
           [ -n "$obj" ] || { echo "::error::config claims susfs but no susfs object exists in the output tree - something's lying"; exit 1; }
           echo "[+] susfs verified in the walls: CONFIG_KSU_SUSFS=y and $(basename "$obj") on disk"
 
+      - name: Verify the kernel hardening made it into the build
+        shell: bash
+        run: |
+          cd kernel_workspace
+          cfg="$(find bazel-bin/common out -maxdepth 5 -name .config -type f 2>/dev/null | head -n1 || true)"
+          [ -n "$cfg" ] || { echo "::error::no .config anywhere after the build - can't verify the hardening"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/scripts/hardening_config.py" verify --config "$cfg" \
+            --manifest "$GITHUB_WORKSPACE/hardening-manifest.json" \
+            --report "$GITHUB_WORKSPACE/hardening-report.txt"
+
       - name: Build & Package Mosey wonder KSU Module (out-of-tree `.ko`)
         id: mosey
 
@@ -1954,6 +1958,7 @@ jobs:
           Root Implementation: ${{ matrix.root_variant }}
           Metamodule: ${{ inputs.metamodule }}
           Partition Guards: Baseband-guard $(cfg_state BBG), nv_guard $(cfg_state NV_WRITE_GUARD)
+          $(cat "$GITHUB_WORKSPACE/hardening-report.txt" 2>/dev/null || echo "Kernel hardening: not verified")
           Networking Suite: $(cfg_state TCP_CONG_BBR) (stock BBR + FQ/CAKE; the BBRv3 backport is not applied)
           Extended BPF/BTF: $(cfg_state DEBUG_INFO_BTF)
           NTSync (/dev/ntsync): $(cfg_state NTSYNC)

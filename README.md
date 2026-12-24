@@ -61,8 +61,12 @@ recover. (Pixel 8 and 11 owners: congratulations, you're the QA team now. :P)
   - `/proc/sys/kernel/deny_new_usb` — refuse newly inserted USB devices (host side).
   - `/proc/sys/kernel/deny_usb_gadget` — drop the gadget pullup (peripheral side);
     charging keeps working.
+  - Writing `2` to either one denies and locks the value until the next reboot.
 - **NV write guard** — opt-in LSM that protects `nv_protected.bin` (RF cal / IMEI)
-  from torn writes.
+  from torn writes. Writing `1` to its `locked` parameter freezes it until reboot.
+- **Kernel hardening** — a few config options, built-in boot parameters and a
+  sysctl root module; `BuildInfo.txt` lists what each build carries. Details and
+  what was left out on purpose: `kernel-patches/hardening/README.md`.
 - **Security patch level** — `monthly` (default), `latest-cve`, or `none`.
 - **Custom uname** — set a build name like `Dev_DcS`.
 

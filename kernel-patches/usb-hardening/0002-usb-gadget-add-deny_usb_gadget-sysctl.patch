@@ -6,7 +6,8 @@ gadget function to a host; VBUS (charging) is left alone. Writing 1 bounces
 every registered UDC through its existing vbus work so they disconnect at
 once; writing 0 lets VBUS drive them back up via the core's own
 connect-control path. soft_connect, UDC bind and function activation can't
-reconnect while set. CAP_SYS_ADMIN to flip; defaults to 0.
+reconnect while set. CAP_SYS_ADMIN to flip; defaults to 0. Writing 2 denies
+like 1 and latches: no further write is accepted until reboot.
 
 The write handler does NOT call the connect/disconnect helpers directly:
 they take connect_lock and (on disconnect) udc_lock, so doing that while
@@ -36,7 +37,7 @@ index e28fea6..43638b6 100644
  
  #include <linux/usb/ch9.h>
  #include <linux/usb/gadget.h>
-@@ -68,6 +71,15 @@ static LIST_HEAD(udc_list);
+@@ -68,6 +71,18 @@ static LIST_HEAD(udc_list);
  /* Protects udc_list, udc->driver, driver->is_bound, and related calls */
  static DEFINE_MUTEX(udc_lock);
  
@@ -45,14 +46,17 @@ index e28fea6..43638b6 100644
 + * UDC core refuses to pull up the data lines, so the device cannot present
 + * itself to a host; VBUS (charging) is left untouched. The knob lives at
 + * /proc/sys/kernel/deny_usb_gadget and only CAP_SYS_ADMIN may flip it. It
-+ * defaults to 0, so stock behaviour is unchanged.  -- @Dev_DcS
++ * defaults to 0, so stock behaviour is unchanged. Writing 2 denies like 1
++ * and is a one-way latch: the value cannot be changed again until reboot,
++ * not even by root.  -- @Dev_DcS
 + */
 +static int deny_usb_gadget __read_mostly;
++static DEFINE_MUTEX(deny_usb_gadget_lock);
 +
  /* ------------------------------------------------------------------------- */
  
  /**
-@@ -704,6 +716,11 @@ static int usb_gadget_connect_locked(struct usb_gadget *gadget)
+@@ -704,6 +719,11 @@ static int usb_gadget_connect_locked(struct usb_gadget *gadget)
  {
  	int ret = 0;
  
@@ -64,7 +68,7 @@ index e28fea6..43638b6 100644
  	if (!gadget->ops->pullup) {
  		ret = -EOPNOTSUPP;
  		goto out;
-@@ -1134,7 +1151,7 @@ EXPORT_SYMBOL_GPL(usb_gadget_set_state);
+@@ -1134,7 +1154,7 @@ EXPORT_SYMBOL_GPL(usb_gadget_set_state);
  /* Acquire connect_lock before calling this function. */
  static int usb_udc_connect_control_locked(struct usb_udc *udc) __must_hold(&udc->connect_lock)
  {
@@ -73,7 +77,7 @@ index e28fea6..43638b6 100644
  		return usb_gadget_connect_locked(udc->gadget);
  	else
  		return usb_gadget_disconnect_locked(udc->gadget);
-@@ -1904,6 +1921,64 @@ static const struct bus_type gadget_bus_type = {
+@@ -1904,6 +1924,69 @@ static const struct bus_type gadget_bus_type = {
  	.match = gadget_match_driver,
  };
  
@@ -91,7 +95,12 @@ index e28fea6..43638b6 100644
 +	if (write && !capable(CAP_SYS_ADMIN))
 +		return -EPERM;
 +
-+	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	mutex_lock(&deny_usb_gadget_lock);
++	if (write && deny_usb_gadget == 2)
++		ret = -EPERM;
++	else
++		ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	mutex_unlock(&deny_usb_gadget_lock);
 +	if (ret || !write)
 +		return ret;
 +
@@ -121,7 +130,7 @@ index e28fea6..43638b6 100644
 +		.mode		= 0644,
 +		.proc_handler	= proc_deny_usb_gadget,
 +		.extra1		= SYSCTL_ZERO,
-+		.extra2		= SYSCTL_ONE,
++		.extra2		= SYSCTL_TWO,
 +	},
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
 +	{ }	/* older trees still walk to an empty entry */
