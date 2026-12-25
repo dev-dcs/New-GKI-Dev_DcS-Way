@@ -558,6 +558,13 @@ jobs:
           fi
           cp "$APK" "$GITHUB_WORKSPACE/app_out/FullHouse-${FH_VERSION_NAME}.apk"
           echo "[+] FullHouse ${FH_VERSION_NAME} signed with the kernel's trusted key"
+          MAP=app/build/outputs/mapping/release/mapping.txt
+          mkdir -p "$GITHUB_WORKSPACE/map_out"
+          if [ -f "$MAP" ]; then
+            cp "$MAP" "$GITHUB_WORKSPACE/map_out/FullHouse-${FH_VERSION_NAME}-mapping.txt"
+          else
+            echo "::warning::no R8 mapping at $MAP - crash traces from this APK cannot be read back to source names"
+          fi
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Build Treat Wheel payload (FullHouse fork)
@@ -612,6 +619,14 @@ jobs:
           name: FullHouse-app
           path: app_out/*.apk
           if-no-files-found: error
+
+      - name: Upload the R8 mapping (reads crash traces from this APK back to source names)
+        if: ${{ steps.app.outputs.signed == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: FullHouse-mapping
+          path: map_out/*.txt
+          if-no-files-found: warn
 
   build-all-versions-mosey:
     name: "Build ${{ matrix.kernel_version }} (${{ matrix.lts_version }} | KMI ${{ matrix.kmi_generation }} | ${{ matrix.root_variant }} + Mosey)"
