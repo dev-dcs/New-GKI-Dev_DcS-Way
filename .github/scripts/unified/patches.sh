@@ -273,6 +273,8 @@ if has prochide; then
   fi
 fi
 
+sh "$GITHUB_WORKSPACE/kernel-patches/wifi-drvinfo/apply.sh" .
+
 echo "[+] Integrating boot-state concealment (devdcs_bootstate)..."
 BSD="$GITHUB_WORKSPACE/kernel-patches/bootstate-spoof"
 if [ -f "$BSD/devdcs_bootstate.c" ]; then

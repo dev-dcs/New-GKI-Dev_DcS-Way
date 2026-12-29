@@ -1212,6 +1212,10 @@ jobs:
           fi
           bash "$APPLY" "$GITHUB_WORKSPACE/kernel_workspace/common"
 
+      - name: Guard Wi-Fi driver info against a missing parent device (Quick Share kernel panic)
+        shell: bash
+        run: sh "$GITHUB_WORKSPACE/kernel-patches/wifi-drvinfo/apply.sh" "$GITHUB_WORKSPACE/kernel_workspace/common"
+
       - name: Configure Kernel (`gki_defconfig` & Kleaf Protected Exports for ${{ matrix.kernel_version }})
         shell: bash
         env:
